@@ -85,5 +85,5 @@ jobs:
 
       - name: Run host white-box smoke check (RMUL & RMUC)
         run: |
-          ./tests/host/run_host_test.sh tests/host/test_smoke.c src/app/app_protocol.c
-          ./tests/host/run_host_test.sh tests/host/test_smoke.c src/app/app_protocol.c -DREFEREE_MODE_RMUC=1
+          ./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c
+          ./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c -DREFEREE_MODE_RMUC=1

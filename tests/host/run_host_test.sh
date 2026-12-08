@@ -29,20 +29,20 @@ cd "$REPO_ROOT"
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror \
   -ffunction-sections -fdata-sections \
   -I"$STUBS_DIR" \
-  -Iinclude/caliper/algorithm \
-  -Iinclude/caliper/bsp \
-  -Iinclude/caliper/device \
-  -Iinclude/caliper/app \
+  -Icaliper/inc/algorithm \
+  -Icaliper/inc/bsp \
+  -Icaliper/inc/device \
+  -Icaliper/inc/app \
   "$TEST_SRC" \
   "$STUBS_DIR/h7_host_stubs.c" \
-  src/algorithm/*.c \
-  src/bsp/bsp_stream.c \
-  src/device/dev_peripheral.c \
-  src/device/dev_dji_motor.c \
-  src/device/dev_dm_motor.c \
-  src/device/dev_lk_motor.c \
-  src/device/dev_dji_dt7.c \
-  src/app/app_referee.c \
+  caliper/src/algorithm/*.c \
+  caliper/src/bsp/bsp_stream.c \
+  caliper/src/device/dev_peripheral.c \
+  caliper/src/device/dev_dji_motor.c \
+  caliper/src/device/dev_dm_motor.c \
+  caliper/src/device/dev_lk_motor.c \
+  caliper/src/device/dev_dji_dt7.c \
+  caliper/src/app/app_referee.c \
   "$@" \
   -Wl,--gc-sections \
   -lm \

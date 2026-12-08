@@ -9,10 +9,10 @@
 - **零 `.ioc` / CubeMX 依赖**：由 [`stm32cube_cli`](https://github.com/Zerius486/stm32cube_cli) 读取 [stm32.toml](stm32.toml) 按需拉取官方 HAL/CMSIS 并在 `generated/` 生成时钟树、外设/DMA 初始化与链接脚本，仓库彻底移除庞大的 `Drivers/` 与 `USER CODE` 注释。
 - **D-Cache + DMA 硬件一致性保护**：`board_pre_init()` 在开启 I-Cache / D-Cache 前配置 MPU，将 `RAM_D2`（`0x30000000`, `32 KB`）设为 Non-Cacheable，同时屏蔽外部 FMC/OCTOSPI 推测访问以防 AXI 死锁；6 路串口（含 2 路 RS485 硬件 DE 流控、1 路 SBUS 仅接收）RX 全部采用 `DMA_CIRCULAR` 无 FIFO 环形接收。
 - **分层模块化 C11 架构**：
-  - `include/caliper/bsp` & `src/bsp`：UART（DMA 环形收发 + 动态波特率）、SPI（BMI088）、FDCAN（1/2/3）、PWM、IWDG、环形流与耗时分析；
-  - `include/caliper/device` & `src/device`：DJI/DM/LK 电机、BMI088 IMU、DT7 遥控器与统一外设守护状态机 `PeripheralGuard`（断连/失能强制零输出）；
-  - `include/caliper/algorithm` & `src/algorithm`：12 维 IMU EKF、Joseph 协方差卡尔曼、PID/TD/DOB/前馈、功率分配、底盘动力学解算与在线系统辨识/自动整定；
-  - `include/caliper/app` & `src/app`：FreeRTOS 多任务调度（`Manager` / `Gimbal` / `Chassis` / `Shoot`）、RoboMaster 裁判系统（`RMUL`/`RMUC` 编译期切换）与对齐 `vernier` 的视觉火控协议。
+  - `caliper/inc/bsp` & `caliper/src/bsp`：UART（DMA 环形收发 + 动态波特率）、SPI（BMI088）、FDCAN（1/2/3）、PWM、IWDG、环形流与耗时分析；
+  - `caliper/inc/device` & `caliper/src/device`：DJI/DM/LK 电机、BMI088 IMU、DT7 遥控器与统一外设守护状态机 `PeripheralGuard`（断连/失能强制零输出）；
+  - `caliper/inc/algorithm` & `caliper/src/algorithm`：12 维 IMU EKF、Joseph 协方差卡尔曼、PID/TD/DOB/前馈、功率分配、底盘动力学解算与在线系统辨识/自动整定；
+  - `caliper/inc/app` & `caliper/src/app`：FreeRTOS 多任务调度（`Manager` / `Gimbal` / `Chassis` / `Shoot`）、RoboMaster 裁判系统（`RMUL`/`RMUC` 编译期切换）与对齐 `vernier` 的视觉火控协议。
 - **主机 C11 白盒测试与自动化整定**：提供零硬件依赖的主机桩环境（`tests/host/`）以及基于采集数据的参数辨识与整定工具（`tools/tuning/`）。
 
 ---
@@ -28,8 +28,9 @@ caliper/
 │   ├── board_main.c                 # board_pre_init() MPU 配置与 main() 内核启动
 │   ├── board_rtos.c                 # FreeRTOS 线程创建与溢出/分配失败钩子
 │   └── FreeRTOSConfig.h             # FreeRTOS 内核与 CMSIS-RTOS v2 配置
-├── include/caliper/                 # 公共头文件（bsp / device / algorithm / app）
-├── src/                             # 对应实现源码（bsp / device / algorithm / app）
+├── caliper/
+│   ├── inc/                         # 公共头文件（bsp / device / algorithm / app）
+│   └── src/                         # 对应实现源码（bsp / device / algorithm / app）
 ├── third_party/                     # 独立管理的 FreeRTOS 与 CMSIS-DSP 第三方源码
 ├── tests/host/                      # 主机 C11 白盒桩测试（RMUL / RMUC）
 ├── tools/tuning/                    # Python 自动采集与控制参数辨识/整定工具
@@ -77,8 +78,8 @@ stm32 flash -B -m    # 编译并烧录后自动开启 921600 串口监视器
 ### 4. 运行主机 C11 白盒测试
 
 ```bash
-./tests/host/run_host_test.sh tests/host/test_smoke.c src/app/app_protocol.c
-./tests/host/run_host_test.sh tests/host/test_smoke.c src/app/app_protocol.c -DREFEREE_MODE_RMUC=1
+./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c
+./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c -DREFEREE_MODE_RMUC=1
 ```
 
 ---

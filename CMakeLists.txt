@@ -84,18 +84,18 @@ target_compile_options(CMSIS_DSP PRIVATE
 # Application, Device, Algorithm, BSP, and Board sources
 file(GLOB_RECURSE CALIPER_SOURCES CONFIGURE_DEPENDS
     "board/*.c"
-    "src/bsp/*.c"
-    "src/device/*.c"
-    "src/algorithm/*.c"
-    "src/app/*.c"
+    "caliper/src/bsp/*.c"
+    "caliper/src/device/*.c"
+    "caliper/src/algorithm/*.c"
+    "caliper/src/app/*.c"
 )
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${CALIPER_SOURCES})
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     "board"
-    "include/caliper/bsp"
-    "include/caliper/device"
-    "include/caliper/algorithm"
-    "include/caliper/app"
+    "caliper/inc/bsp"
+    "caliper/inc/device"
+    "caliper/inc/algorithm"
+    "caliper/inc/app"
 )
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     REFEREE_MODE_${REFEREE_MODE}=1

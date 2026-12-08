@@ -4,10 +4,10 @@
 
 - `stm32.toml` + `stm32cube_cli` (`stm32 gen`) owns `generated/` (HAL config, `linker.ld`, clock tree, GPIO/UART/SPI/TIM/FDCAN/DMA init, `hal_timebase_tim.c`, `stm32_it.c`). Never manually edit `generated/`.
 - `board/`: Board entry (`board_main.c` with `board_pre_init()` MPU setup and `main()`), FreeRTOS thread bootstrap (`board_rtos.c`), and `FreeRTOSConfig.h`.
-- `include/caliper/bsp/` & `src/bsp/`: Hardware wrappers (`bsp_uart`, `bsp_spi`, `bsp_fdcan`, `bsp_iwdg`, `bsp_stream`, `bsp_profile`, `bsp_debug_log`, `bsp_pwm`).
-- `include/caliper/device/` & `src/device/`: Peripheral drivers (`dev_dji_motor`, `dev_dm_motor`, `dev_lk_motor`, `dev_bmi088`, `dev_dji_dt7`) and unified lifecycle state machine (`dev_peripheral`). Every actuator or sensor driver MUST embed `PeripheralGuard` and force zero control/torque output when disabled, offline, or faulted.
-- `include/caliper/algorithm/` & `src/algorithm/`: Pure C11, zero global mutable state, caller-allocated structs, SI units (`rad`, `rad/s`, `m`, `m/s`, `A`, `N·m`, `s`).
-- `include/caliper/app/` & `src/app/`: Robot configuration, FreeRTOS task logic, referee system (`app_referee`, `REFEREE_MODE=RMUL|RMUC`, default `RMUL`), vision protocol (aligned with `vernier`), and tuning telemetry.
+- `caliper/inc/bsp/` & `caliper/src/bsp/`: Hardware wrappers (`bsp_uart`, `bsp_spi`, `bsp_fdcan`, `bsp_iwdg`, `bsp_stream`, `bsp_profile`, `bsp_debug_log`, `bsp_pwm`).
+- `caliper/inc/device/` & `caliper/src/device/`: Peripheral drivers (`dev_dji_motor`, `dev_dm_motor`, `dev_lk_motor`, `dev_bmi088`, `dev_dji_dt7`) and unified lifecycle state machine (`dev_peripheral`). Every actuator or sensor driver MUST embed `PeripheralGuard` and force zero control/torque output when disabled, offline, or faulted.
+- `caliper/inc/algorithm/` & `caliper/src/algorithm/`: Pure C11, zero global mutable state, caller-allocated structs, SI units (`rad`, `rad/s`, `m`, `m/s`, `A`, `N·m`, `s`).
+- `caliper/inc/app/` & `caliper/src/app/`: Robot configuration, FreeRTOS task logic, referee system (`app_referee`, `REFEREE_MODE=RMUL|RMUC`, default `RMUL`), vision protocol (aligned with `vernier`), and tuning telemetry.
 
 ## Memory & Cache Rules (STM32H723VG)
 
@@ -22,5 +22,5 @@
 
 ## Verification & Git Conventions
 
-- After modifying `src/algorithm/`, `src/device/`, or `src/app/`, run host white-box tests via `./tests/host/run_host_test.sh tests/host/test_smoke.c src/app/app_protocol.c` (plus `-DREFEREE_MODE_RMUC=1`) and verify firmware builds via `stm32 gen && stm32 build && stm32 build -r`.
+- After modifying `caliper/src/algorithm/`, `caliper/src/device/`, or `caliper/src/app/`, run host white-box tests via `./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c` (plus `-DREFEREE_MODE_RMUC=1`) and verify firmware builds via `stm32 gen && stm32 build && stm32 build -r`.
 - Commit messages must use Chinese Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, `perf(scope): ...`).
