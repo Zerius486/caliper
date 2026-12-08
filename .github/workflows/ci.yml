@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Firmware / ${{ matrix.preset }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
+
+      - name: Set up uv and stm32cube_cli
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install stm32cube_cli
+        run: uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v0.2.0
+
+      - name: Generate BSP and build
+        run: |
+          stm32 gen
+          stm32 build --preset ${{ matrix.preset }}
+          stm32 size --preset ${{ matrix.preset }} --top 10
+
+      - name: Build RMUC variant
+        if: matrix.preset == 'Release'
+        run: |
+          cmake -B build/Release-RMUC -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release -DREFEREE_MODE=RMUC
+          cmake --build build/Release-RMUC --parallel 2
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.preset }}
+          path: |
+            build/${{ matrix.preset }}/caliper.elf
+            build/${{ matrix.preset }}/caliper.map
+          if-no-files-found: error
+          retention-days: 7
+
+  tools:
+    name: Python tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --locked
+
+      - name: Check syntax & CLI
+        run: |
+          uv run python -m compileall -q tools/tuning
+          uv run python tools/tuning/collect.py --help
+          uv run python tools/tuning/tune.py --help
+
+  host-tests:
+    name: Host C11 smoke tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run host white-box smoke check (RMUL & RMUC)
+        run: |
+          ./tests/host/run_host_test.sh tests/host/test_smoke.c src/app/app_protocol.c
+          ./tests/host/run_host_test.sh tests/host/test_smoke.c src/app/app_protocol.c -DREFEREE_MODE_RMUC=1

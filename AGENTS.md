@@ -1,0 +1,26 @@
+# Caliper Engineering Rules
+
+## Architecture & Layering
+
+- `stm32.toml` + `stm32cube_cli` (`stm32 gen`) owns `generated/` (HAL config, `linker.ld`, clock tree, GPIO/UART/SPI/TIM/FDCAN/DMA init, `hal_timebase_tim.c`, `stm32_it.c`). Never manually edit `generated/`.
+- `board/`: Board entry (`board_main.c` with `board_pre_init()` MPU setup and `main()`), FreeRTOS thread bootstrap (`board_rtos.c`), and `FreeRTOSConfig.h`.
+- `include/caliper/bsp/` & `src/bsp/`: Hardware wrappers (`bsp_uart`, `bsp_spi`, `bsp_fdcan`, `bsp_iwdg`, `bsp_stream`, `bsp_profile`, `bsp_debug_log`, `bsp_pwm`).
+- `include/caliper/device/` & `src/device/`: Peripheral drivers (`dev_dji_motor`, `dev_dm_motor`, `dev_lk_motor`, `dev_bmi088`, `dev_dji_dt7`) and unified lifecycle state machine (`dev_peripheral`). Every actuator or sensor driver MUST embed `PeripheralGuard` and force zero control/torque output when disabled, offline, or faulted.
+- `include/caliper/algorithm/` & `src/algorithm/`: Pure C11, zero global mutable state, caller-allocated structs, SI units (`rad`, `rad/s`, `m`, `m/s`, `A`, `N·m`, `s`).
+- `include/caliper/app/` & `src/app/`: Robot configuration, FreeRTOS task logic, referee system (`app_referee`, `REFEREE_MODE=RMUL|RMUC`, default `RMUL`), vision protocol (aligned with `vernier`), and tuning telemetry.
+
+## Memory & Cache Rules (STM32H723VG)
+
+- `board_pre_init()` configures MPU before `board_init()` enables `I-Cache` and `D-Cache`.
+- `RAM_D2` (`0x30000000`, `32 KB`) is configured by MPU as Normal Non-Cacheable. All `DMA1`/`DMA2` TX/RX buffers MUST be placed in `.dma_buffer` and aligned to 32-byte Cache Lines (`__attribute__((section(".dma_buffer"), aligned(32)))`). `DMA1`/`DMA2` cannot access `DTCM`.
+- High-frequency 1 kHz state objects (e.g. `g_bmi088`) should be placed in `.dtcmram` (`0x20000000`, `128 KB`). Never allocate multi-KB structs on FreeRTOS task stacks.
+
+## Numerical & FPU Rules (Cortex-M7 FPv5-D16)
+
+- Never use bare `M_PI` in `float` expressions without a `(float)` cast or `float` constants.
+- All public algorithm entry points MUST guard against `NULL` pointers, `!isfinite()` inputs, and `dt <= 0.0f`.
+
+## Verification & Git Conventions
+
+- After modifying `src/algorithm/`, `src/device/`, or `src/app/`, run host white-box tests via `./tests/host/run_host_test.sh tests/host/test_smoke.c src/app/app_protocol.c` (plus `-DREFEREE_MODE_RMUC=1`) and verify firmware builds via `stm32 gen && stm32 build && stm32 build -r`.
+- Commit messages must use Chinese Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, `perf(scope): ...`).

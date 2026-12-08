@@ -1,0 +1,11 @@
+[project]
+name = "caliper"
+version = "0.1.0"
+description = "Zero-Cube STM32H723 RoboMaster embedded control framework built with stm32cube_cli"
+requires-python = ">=3.11"
+dependencies = [
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "pyserial>=3.5",
+    "scipy>=1.11",
+]

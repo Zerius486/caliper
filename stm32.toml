@@ -1,0 +1,282 @@
+[project]
+name = "caliper"
+mcu = "STM32H723VG"
+c_standard = "11"
+cpp = false
+extra_hal_modules = ["IWDG"]
+
+[clock]
+source = "hse"
+hse_hz = 24000000
+sysclk_hz = 480000000
+pwr_supply = "ldo"
+
+[hal]
+timebase = "TIM6"
+timebase_irq_priority = 15
+rtos = "freertos"
+
+[linker]
+primary_ram = "AXISRAM"
+
+[linker.regions.RAM_D2]
+origin = 0x30000000
+size = 32768
+kind = "ram"
+
+[linker.sections.dma_buffer]
+region = "RAM_D2"
+align = 32
+noload = true
+
+[linker.sections.dtcmram]
+region = "DTCM"
+align = 4
+noload = true
+
+[peripherals.gpio.key__input]
+pin = "PA15"
+mode = "input"
+label = "KEY__INPUT"
+
+[peripherals.gpio.bmi088_accel_cs]
+pin = "PC0"
+mode = "output_pp"
+speed = "very_high"
+initial = "high"
+label = "BMI088_ACCEL_CS"
+
+[peripherals.gpio.dc24_1__output]
+pin = "PC13"
+mode = "output_pp"
+initial = "high"
+label = "DC24_1__OUTPUT"
+
+[peripherals.gpio.dc24_0__output]
+pin = "PC14"
+mode = "output_pp"
+initial = "high"
+label = "DC24_0__OUTPUT"
+
+[peripherals.gpio.dc5__output]
+pin = "PC15"
+mode = "output_pp"
+initial = "high"
+label = "DC5__OUTPUT"
+
+[peripherals.gpio.bmi088_gyro_cs]
+pin = "PC3"
+mode = "output_pp"
+speed = "very_high"
+initial = "high"
+label = "BMI088_GYRO_CS"
+
+[peripherals.gpio.bmi088_accel_interrupt]
+pin = "PE10"
+mode = "input"
+label = "BMI088_ACCEL_INTERRUPT"
+
+[peripherals.gpio.bmi088_gyro__interrupt]
+pin = "PE12"
+mode = "input"
+label = "BMI088_GYRO__INTERRUPT"
+
+[peripherals.uart.UART5]
+baud = 100000
+mode = "rx"
+rx = "PD2"
+word_length = 9
+stop_bits = 2
+parity = "even"
+irq = true
+
+[peripherals.uart.UART5.dma.rx]
+stream = "DMA1_Stream4"
+mode = "circular"
+priority = "low"
+fifo = false
+irq = true
+
+[peripherals.uart.UART7]
+baud = 921600
+tx = "PE8"
+rx = "PE7"
+irq = true
+
+[peripherals.uart.UART7.dma.rx]
+stream = "DMA1_Stream7"
+mode = "circular"
+priority = "low"
+fifo = false
+irq = true
+
+[peripherals.uart.UART7.dma.tx]
+stream = "DMA2_Stream0"
+mode = "normal"
+priority = "low"
+fifo = true
+fifo_threshold = "full"
+irq = true
+
+[peripherals.uart.USART1]
+baud = 921600
+tx = "PA9"
+rx = "PA10"
+irq = true
+
+[peripherals.uart.USART1.dma.rx]
+stream = "DMA1_Stream5"
+mode = "circular"
+priority = "low"
+fifo = false
+irq = true
+
+[peripherals.uart.USART1.dma.tx]
+stream = "DMA1_Stream6"
+mode = "normal"
+priority = "low"
+fifo = true
+fifo_threshold = "full"
+irq = true
+
+[peripherals.uart.USART10]
+baud = 921600
+tx = "PE3"
+rx = "PE2"
+irq = true
+
+[peripherals.uart.USART10.dma.rx]
+stream = "DMA2_Stream1"
+mode = "circular"
+priority = "low"
+fifo = false
+irq = true
+
+[peripherals.uart.USART10.dma.tx]
+stream = "DMA2_Stream2"
+mode = "normal"
+priority = "low"
+fifo = false
+irq = true
+
+[peripherals.uart.USART2]
+baud = 1000000
+tx = "PD5"
+rx = "PD6"
+rs485_de = "PD4"
+irq = true
+
+[peripherals.uart.USART2.dma.rx]
+stream = "DMA1_Stream1"
+mode = "circular"
+priority = "low"
+fifo = false
+irq = true
+
+[peripherals.uart.USART2.dma.tx]
+stream = "DMA1_Stream0"
+mode = "normal"
+priority = "low"
+fifo = true
+fifo_threshold = "full"
+irq = true
+
+[peripherals.uart.USART3]
+baud = 1000000
+tx = "PD8"
+rx = "PD9"
+rs485_de = "PB14"
+irq = true
+
+[peripherals.uart.USART3.dma.rx]
+stream = "DMA1_Stream2"
+mode = "circular"
+priority = "low"
+fifo = false
+irq = true
+
+[peripherals.uart.USART3.dma.tx]
+stream = "DMA1_Stream3"
+mode = "normal"
+priority = "low"
+fifo = true
+fifo_threshold = "full"
+irq = true
+
+[peripherals.spi.SPI2]
+mode = "master"
+sck = "PB13"
+miso = "PC2"
+mosi = "PC1"
+prescaler = 8
+cpol = "high"
+cpha = "2edge"
+data_size = 8
+irq = true
+
+[peripherals.spi.SPI2.dma.rx]
+stream = "DMA2_Stream3"
+mode = "normal"
+priority = "low"
+fifo = true
+fifo_threshold = "full"
+irq = true
+
+[peripherals.spi.SPI2.dma.tx]
+stream = "DMA2_Stream4"
+mode = "normal"
+priority = "low"
+fifo = false
+irq = true
+
+[peripherals.tim.TIM3]
+prescaler = 239
+period = 9999
+channels = { 4 = "PB1" }
+irq = false
+
+[peripherals.can.FDCAN1]
+tx = "PD1"
+rx = "PD0"
+baud = 1000000
+prescaler = 3
+seg1 = 29
+seg2 = 10
+sjw = 10
+irq = true
+
+[peripherals.can.FDCAN2]
+tx = "PB6"
+rx = "PB5"
+baud = 1000000
+prescaler = 3
+seg1 = 29
+seg2 = 10
+sjw = 10
+irq = true
+
+[peripherals.can.FDCAN3]
+tx = "PD13"
+rx = "PD12"
+baud = 1000000
+prescaler = 3
+seg1 = 29
+seg2 = 10
+sjw = 10
+irq = true
+
+[build]
+preset = "Debug"
+extra_cflags = ["-fstack-usage"]
+use_printf_float = true
+heap_size = 0x5000
+stack_size = 0x5000
+
+[flash]
+backend = "auto"
+probe = "auto"
+speed_khz = 4000
+
+[monitor]
+port = "auto"
+baud = 921600
