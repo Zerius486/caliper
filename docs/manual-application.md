@@ -2,7 +2,7 @@
 
 ## 工程结构
 
-`Core/` 保存 CubeMX 生成的启动与外设代码，`Drivers/`、`Middlewares/` 提供 HAL、CMSIS-DSP 和 FreeRTOS。Skywalker 分为四层：
+`stm32.toml` 由 `stm32cube_cli`（`stm32 gen`）在 `generated/` 生成 HAL 配置、外设/DMA 初始化与链接脚本，`board/` 负责 MPU 配置与 FreeRTOS 引导，`third_party/` 提供 FreeRTOS；Caliper 分为四层（`caliper/inc/` 与 `caliper/src/` 下对称组织 `bsp`、`device`、`algorithm`、`app`）：
 
 | 层 | 职责 |
 | --- | --- |
@@ -15,11 +15,11 @@ Device 使用 BSP 通信，也可组合算法；Application 组织设备和控�
 
 启动顺序为外设初始化、内核初始化、`AppConfigInit()`、创建任务、启动调度器，随后执行各任务的 `TaskInit()` 和 `TaskLoop()`。`app_task.c` 用 `osDelayUntil()` 周期调度，当前 RTOS tick 为 1 ms。
 
-常规开发修改 `app_config.h/.c`、`app_robot.c`、`app_protocol.h/.c`，机构复杂时可拆分应用文件。裁判系统解析位于 `app_referee.h/.c`。当前 `AppConfigInit()` 初始化默认关闭的调试记录器；`ManagerTaskInit()` / `ManagerTaskLoop()` 已接入 `PeripheralManager` 轮询、关键外设急停联锁与 500 ms 硬件看门狗（`BspIwdgInit(500U)` / `BspIwdgFeed()`，`DEBUG` 调试暂停时自动冻结计数），其余三个任务循环为空，实际设备、控制逻辑和通信接收回调仍需由应用接入。
+常规开发修改 `app_config.h/.c`、`app_robot.c`、`app_protocol.h/.c`，机构复杂时可拆分应用文件。裁判系统解析位于 `app_referee.h/.c`。当前 `ManagerTaskInit()` / `ManagerTaskLoop()` 已接入 `PeripheralManager` 轮询、关键外设急停联锁与 500 ms 硬件看门狗（`BspIwdgInit(500U)` / `BspIwdgFeed()`，`DEBUG` 调试暂停时自动冻结计数），其余三个任务循环为空，实际设备、控制逻辑和通信接收回调仍需由应用接入。
 
 ## 1. 配置外设与机构
 
-通过 `h7_framework.ioc` 配置引脚、时钟、CAN、UART 和 SPI。在 `app_config.h/.c` 中定义板卡角色、控制来源、任务周期和机构参数，并声明需要共享的设备对象。
+通过根目录 `stm32.toml` 配置引脚、时钟、CAN、UART、SPI 与 DMA，修改后执行 `stm32 gen` 重新生成 `generated/`。在 `app_config.h/.c` 中定义板卡角色、控制来源、任务周期和机构参数，并声明需要共享的设备对象。
 
 普通自定义串口优先使用 UART1、UART7、UART10；UART2/3 用于 RS485，UART5 用于 DT7，按实际硬件用途分配。仅填写串口句柄不会自动注册接收回调。
 
@@ -29,10 +29,10 @@ Device 使用 BSP 通信，也可组合算法；Application 组织设备和控�
 
 ### Cache 与 DMA 内存布局
 
-`Core/Src/main.c` 在系统启动时调用 `MPU_Config()` 并同时开启 `I-Cache` 与 `D-Cache`：
+`board/board_main.c` 中的 `board_pre_init()` 在 `board_init()` 开启 `I-Cache` 与 `D-Cache` 前调用 `MPU_Config()`：
 
-- `RAM_D2`（`0x30000000`，`32 KB`）被 MPU 配置为 **Normal Non-Cacheable**（`MPU_TEX_LEVEL1`、`Shareable`），并在 `Core/Src/system_stm32h7xx.c` 中启用 `DATA_IN_D2_SRAM` 打开 D2 SRAM1/2 时钟；外部 `0x60000000–0x9FFFFFFF` 区域设为 `NO_ACCESS` + `XN` 防止推测访问引发 AXI 总线死锁。
-- 链接脚本 `STM32H723XG_FLASH.ld` 将 `.dma_buffer (NOLOAD)` 放置于 `RAM_D2`，将 `.dtcmram (NOLOAD)` 放置于 0 等待周期的 `DTCMRAM`（`0x20000000`，`128 KB`，如 `g_bmi088`），启动汇编 `startup_stm32h723xx.s` 在进 `main()` 前自动清零这两个段。后续新增使用 DMA1/DMA2 的外设缓冲区时，应统一放入 `.dma_buffer` 段并按 32 字节对齐（注意 `DMA1/DMA2` 不可访问 `DTCMRAM`）。
+- `RAM_D2`（`0x30000000`，`32 KB`）被 MPU 配置为 **Normal Non-Cacheable**（`MPU_TEX_LEVEL1`、`Shareable`）；外部 `0x60000000–0x9FFFFFFF` 区域设为 `NO_ACCESS` + `XN` 防止推测访问引发 AXI 总线死锁。
+- 由 `stm32.toml` 生成的 `generated/linker.ld` 将 `.dma_buffer (NOLOAD)` 放置于 `RAM_D2`，将 `.dtcmram (NOLOAD)` 放置于 0 等待周期的 `DTCM`（`0x20000000`，`128 KB`，如 `g_bmi088`）。后续新增使用 DMA1/DMA2 的外设缓冲区时，应统一放入 `.dma_buffer` 段并按 32 字节对齐（注意 `DMA1/DMA2` 不可访问 `DTCM`）。
 
 ### 外设使能与守护
 
@@ -87,7 +87,7 @@ uint32_t ShootTaskInit(void);
 void ShootTaskLoop(void);
 ```
 
-初始化返回任务周期（ms）。默认从 `g_app_task_config` 读取，均为 1 ms。算法 `sampling_time` 使用秒，与实际调用周期一致。
+初始化返回任务周期（ms）。默认从 `g_app_task_config` 读取（Manager 默认 10 ms，Gimbal / Chassis / Shoot 默认 1 ms）。算法 `sampling_time` 使用秒，与实际调用周期一致。
 
 典型控制顺序：
 
@@ -135,10 +135,10 @@ SteerSpeedCorrect(&chassis.state, angle, angle_scale, drive_speed);
 
 ## 4. 编译与测量
 
-根目录 `CMakeLists.txt` 递归收集 Skywalker 各层 `Src/` 下的 C 文件，包含各层 `Inc/`。新增或删除源文件后，下次构建会自动重新配置 CMake；替换应用时确保每组任务只有一份强定义。
+根目录 `CMakeLists.txt` 递归收集 `board/` 与 `caliper/src/` 各层下的 C 文件，包含 `board/` 与 `caliper/inc/` 各层头文件。新增或删除源文件后，下次构建会自动重新配置 CMake；替换应用时确保每组任务只有一份强定义。
 
-编译命令及工具链见[README](../README.md#编译)。Debug 和 Release 输出分别位于 `build/Debug/`、`build/Release/`。
+编译命令及工具链见[README](../README.md#快速构建与烧录)。Debug 和 Release 输出分别位于 `build/Debug/`、`build/Release/`。
 
 测量用时使用 `bsp_profile.h`：先调用 `ProfileInit()`、`ProfileReset()`，再用 `ProfileBegin()`/`ProfileEnd()` 包围待测代码。结果为 CPU 周期，包含期间的中断和任务抢占；单次测量应短于 32 位计数器回绕周期。
 
-控制算法见[算法说明](algorithms.md)，整定调用见[自动整定与辨识](autotune.md)。
+控制算法与系统辨识见[算法说明](algorithms.md)。

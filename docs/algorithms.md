@@ -1,20 +1,27 @@
 # 算法说明
 
-通用算法位于 `Skywalker/Algorithm/Inc/` 和 `Src/`，通过 C 对象与函数组合。下表列出主要模块及用途；SIFt-RLS、PI 性能优化和帕累托整定按实验功能使用。
+通用算法位于 `caliper/inc/algorithm/` 和 `caliper/src/algorithm/`，纯 C11 无外部矩阵库依赖，通过 C 对象与函数组合。下表列出主要模块及用途。
 
 ## 控制与反馈处理
 
 | 模块 | 用途 | 接口或配置 |
 | --- | --- | --- |
 | `alg_pid` | 并联 PID，支持梯形积分、微分先行、参考差分前馈、条件积分、死区与限幅 | `PidInit/Calculate/Reset`；`PidSetGains` 改参，`PidTrackOutput` 跟踪外部限幅 |
+| `alg_ladrc` | 1 阶 / 2 阶 ZOH 离散线性自抗扰控制（LESO + LSEF） | `LadrcInit/Calculate/Reset`；仅配 $(\omega_0,\omega_c,b_0)$，`LadrcSetPeriodMs` 更新离散步长 $h$ |
 | `alg_dob` | 一阶 Q 滤波扰动观测器，输出补偿电流 | `DobInit/Update/Reset`；输入实际电流与转子速度 |
-| `alg_td` | 临界阻尼二阶跟踪微分器，输出平滑值与微分估计 | `r`、`dt` |
 | `alg_td_nl` | 含 Fhan 分段函数的非线性跟踪微分器 | `r` 为跟踪加速度上限，滤波时间 $h\geq\Delta t$ |
 | `alg_lpf` | 一阶低通与二历史输出的递推平滑 | `alpha` 或 `alpha_1/alpha_2` |
 | `alg_median` | 固定 5 点中值滤波 | 抑制孤立尖峰 |
 | `alg_notch` | 二阶陷波 | 中心频率 `f0`、品质因数 `Q`、采样率 `fs` |
 
 PID 的 `output_max` 必须为正；`integral_max` 限制误差积分。当 $K_i>0$ 且积分输出预算为 $I_{\max}$ 时，设置为 $I_{\max}/K_i$。外部电流限幅或功率分配后，用 `PidTrackOutput()` 反馈“最终执行量减限幅前总请求”的差值。
+
+`alg_ladrc` 采用**零阶保持（ZOH）当前线性扩张状态观测器（LESO）+ 离散状态反馈（LSEF）**，令 $\alpha = 1 - e^{-\omega_0 h}$、$\delta = 1 - e^{-\omega_c h}$，即使 $\omega_0 h$ 较大时也无前向欧拉发散风险：
+
+- **1 阶（速度环）**：$l_1 = \alpha(2-\alpha)$、$l_2 = \alpha^2 / h$、$k_p = \delta / h$；
+- **2 阶（位置环）**：$l_1 = \alpha(3-3\alpha+\alpha^2)$、$l_2 = 3\alpha^2(2-\alpha)/(2h)$、$l_3 = \alpha^3/h^2$、$k_p = \delta^2/h^2$、$k_d = \delta(4-\delta)/(2h)$。
+
+DJI 电机（`GM6020` / `M2006` / `M3508`）可通过 `DjiMotorInitLadrc()` 启用 LADRC（速度环自动选 1 阶，位置环自动选 2 阶），并通过 `AppTaskBindPeriod(task_id, DjiMotorLadrcPeriodCallback, &motor)`（或 `LadrcPeriodCallback`）将离散步长 $h$ 自动绑定到对应任务周期 `period_ms * 0.001f`。外部限幅或功率分配后调用 `DjiMotorTrackOutput()` 防止 LESO 饱和。
 
 DOB 使用名义惯性模型：
 
@@ -42,6 +49,7 @@ $$
 
 | 模块 | 用途 | 使用条件 |
 | --- | --- | --- |
+| `alg_matrix` | 纯 C11 单精度浮点矩阵运算（加/减/乘/转置，1–3 阶解析逆 + 4–8 阶列主元 Gauss-Jordan） | 零内部状态，外部提供数据缓冲区 |
 | `alg_kf` | 通用线性 Kalman 预测与观测更新 | 应用配置 F/B/H/Q/R/P，工作区由调用方提供 |
 | `alg_imu_ekf` | 融合三轴陀螺与加速度 | 六状态：roll/pitch/yaw 和陀螺零偏 |
 | `alg_quaternion` | 四元数乘法、归一化、欧拉角转换 | 姿态数学 |
@@ -67,8 +75,6 @@ IMU EKF 用角速度预测、重力观测修正姿态。当前没有绝对航向
 | `MotionTrajectoryReset/Update` | 五次轨迹，目标变化时保持位置、速度、加速度连续；时长由应用指定 |
 | `SteerSetpointReset/Update` | 按轮速加速度、舵向速度生成四舵轮协调目标，含选向滞回与静止预转向 |
 | `SteerSpeedCorrect` | 按实际舵角误差修正驱动轮速 |
-| `MotorPowerEstimate` | 累加各电机功率 $\max(k_i i^2+K_t\omega i,0)$ |
-| `MotorPowerScale` | 二分求所有电流的统一缩放比例 |
 | `ChassisEstimateVelocity` | 由四轮反馈最小二乘反算车体速度，含奇异性检查与加权陀螺约束，输出残差 |
 | `LeverArmCompensatorInit/Reset/SetArm/Update` | IMU 刚体杆臂效应（切向/向心/科里奥利及相对加速度）补偿至质心 |
 | `ChassisSpeedKfConfigInit/Init/Reset/Update` | 3 状态 $[v,a,b_a]$ 轮速/惯导融合滤波器，支持打滑/腾空高方差降权 |
@@ -89,18 +95,27 @@ $$
 
 $a\geq0$ 调节衰减，0 关闭修正，1 使用原角度误差。输出保留驱动方向。修正结果送入驱动速度环，不写回 `SteerSetpoint.wheels`，避免重复衰减。调用示例见[舵轮驱动速度修正](manual-application.md#舵轮驱动速度修正)。
 
-## 辨识与整定
+## 在线系统辨识（`alg_sysid`）
 
-| 模块 | 功能 |
-| --- | --- |
-| `alg_sysid` | 四参数积分 RLS，估计等效惯性、黏性阻尼、库仑摩擦、恒定负载；可选 SIFt-RLS |
-| `alg_autotune` | 主动辨识、模型生成速度 PI、可选位置与 DOB 验证；正常运行可慢速自适应 |
-| `alg_pid_tune` | 借鉴 DiffTune+ 的敏感度优化，调整速度 PI 的两个增益 |
-| `alg_motor_tune` | 机构特征测量、最多 27 组候选测试、性能约束与重复搜索内验证，导出非支配候选 |
+`alg_sysid` 基于电流坐标机械模型与窗口积分方程估计等效参数，消除直接差分角速度引入的噪声：
 
-`alg_multisine` 提供闭环多正弦参考，最多 8 个谐波；接口为 `MultisineInit/Start/Calculate/Cancel`。应用选择接入的控制器并记录实际周期与测量标记，频响在[离线工具](../tools/tuning/README.md)中计算。
+$$
+i = M\frac{d\omega}{dt} + B\omega + F\operatorname{sign}(\omega) + L,
+\qquad
+M = \frac{J}{K_t} = \frac{1}{b_0},
+\qquad
+B = \frac{b}{K_t}
+$$
 
-应用提供反馈、最终执行指令、开始/取消和结果处理入口。当前流程需要有限行程边界及双向测试，未提供连续旋转、单向机构模式、结构化结果导出和工况参数函数。调试时可使用串口记录器保存整定波形和英文事件，说明见[整定工具文档](../tools/tuning/README.md)。模型、参数范围、指标定义及示例见[自动整定与辨识](autotune.md)，整定状态机与全流程参考[自动整定流程图](tuning_pipeline_flowchart.pdf)。
+对采样窗口积分后通过四维 RLS（可选指数遗忘 `kSysidExponential` 或子空间遗忘 `kSysidSubspace` / SIFt-RLS）在线更新参数：
+
+$$
+\int i\,dt = M\Delta\omega + B\int\omega\,dt + F\int\operatorname{sign}(\omega)\,dt + L\Delta t
+$$
+
+- 接口：`SysidInit()`、`SysidUpdate()`、`SysidGetModel()`、`SysidPredictionInit/Update/GetResult()`。
+- 辨识得到的 $M, B, F$ 可通过 `GimbalFeedforwardLoadSysidModel()` 直接装入前馈参数，也可取 $b_0 = 1/M$ 作为 `alg_ladrc` 的标称控制增益。
+- 注意区分电流坐标惯量 $M$（$\mathrm{A\,s^2/rad}$）与 `alg_dob` 使用的转子侧物理惯量 $J$（$\mathrm{kg\,m^2}$）。
 
 ## 数值与通信辅助
 

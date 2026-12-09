@@ -55,35 +55,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  tools:
-    name: Python tools
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Install Python dependencies
-        run: uv sync --locked
-
-      - name: Check syntax & CLI
-        run: |
-          uv run python -m compileall -q tools/tuning
-          uv run python tools/tuning/collect.py --help
-          uv run python tools/tuning/tune.py --help
-
   host-tests:
-    name: Host C11 smoke tests
+    name: Host C11 white-box tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run host white-box smoke check (RMUL & RMUC)
-        run: |
-          ./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c
-          ./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c -DREFEREE_MODE_RMUC=1
+      - name: Run full host white-box test suite (RMUL & RMUC)
+        run: ./tests/host/run_all_tests.sh

@@ -9,11 +9,11 @@
 - **零 `.ioc` / CubeMX 依赖**：由 [`stm32cube_cli`](https://github.com/Zerius486/stm32cube_cli) 读取 [stm32.toml](stm32.toml) 按需拉取官方 HAL/CMSIS 并在 `generated/` 生成时钟树、外设/DMA 初始化与链接脚本，仓库彻底移除庞大的 `Drivers/` 与 `USER CODE` 注释。
 - **D-Cache + DMA 硬件一致性保护**：`board_pre_init()` 在开启 I-Cache / D-Cache 前配置 MPU，将 `RAM_D2`（`0x30000000`, `32 KB`）设为 Non-Cacheable，同时屏蔽外部 FMC/OCTOSPI 推测访问以防 AXI 死锁；6 路串口（含 2 路 RS485 硬件 DE 流控、1 路 SBUS 仅接收）RX 全部采用 `DMA_CIRCULAR` 无 FIFO 环形接收。
 - **分层模块化 C11 架构**：
-  - `caliper/inc/bsp` & `caliper/src/bsp`：UART（DMA 环形收发 + 动态波特率）、SPI（BMI088）、FDCAN（1/2/3）、PWM、IWDG、环形流与耗时分析；
+  - `caliper/inc/bsp` & `caliper/src/bsp`：UART（DMA 环形收发 + 动态波特率）、SPI（BMI088）、FDCAN（1/2/3）、PWM、IWDG、环形流、耗时分析与临界区原语；
   - `caliper/inc/device` & `caliper/src/device`：DJI/DM/LK 电机、BMI088 IMU、DT7 遥控器与统一外设守护状态机 `PeripheralGuard`（断连/失能强制零输出）；
-  - `caliper/inc/algorithm` & `caliper/src/algorithm`：12 维 IMU EKF、Joseph 协方差卡尔曼、PID/TD/DOB/前馈、功率分配、底盘动力学解算与在线系统辨识/自动整定；
+  - `caliper/inc/algorithm` & `caliper/src/algorithm`：纯 C11 矩阵运算、6 维 IMU EKF、Joseph 协方差卡尔曼、PID/ZOH LADRC/Fhan TD/DOB/前馈、功率分配、底盘动力学解算与在线系统辨识（`alg_sysid`）；
   - `caliper/inc/app` & `caliper/src/app`：FreeRTOS 多任务调度（`Manager` / `Gimbal` / `Chassis` / `Shoot`）、RoboMaster 裁判系统（`RMUL`/`RMUC` 编译期切换）与对齐 `vernier` 的视觉火控协议。
-- **主机 C11 白盒测试与自动化整定**：提供零硬件依赖的主机桩环境（`tests/host/`）以及基于采集数据的参数辨识与整定工具（`tools/tuning/`）。
+- **主机 C11 白盒测试**：提供零硬件依赖的主机桩环境（`tests/host/`），覆盖外设守护、电机/IMU/遥控驱动、RMUL/RMUC 协议、控制算法与 LADRC。
 
 ---
 
@@ -22,7 +22,7 @@
 ```text
 caliper/
 ├── stm32.toml                       # 声明式硬件配置（时钟、TIM6 时基、AXISRAM/RAM_D2、外设与 DMA）
-├── CMakeLists.txt                   # 顶层构建（接入 generated/stm32_generated.cmake + FreeRTOS + CMSIS-DSP）
+├── CMakeLists.txt                   # 顶层构建（接入 generated/stm32_generated.cmake + FreeRTOS）
 ├── CMakePresets.json                # Debug / Release Ninja 预设
 ├── board/
 │   ├── board_main.c                 # board_pre_init() MPU 配置与 main() 内核启动
@@ -31,10 +31,9 @@ caliper/
 ├── caliper/
 │   ├── inc/                         # 公共头文件（bsp / device / algorithm / app）
 │   └── src/                         # 对应实现源码（bsp / device / algorithm / app）
-├── third_party/                     # 独立管理的 FreeRTOS 与 CMSIS-DSP 第三方源码
+├── third_party/                     # 独立管理的 FreeRTOS 第三方源码
 ├── tests/host/                      # 主机 C11 白盒桩测试（RMUL / RMUC）
-├── tools/tuning/                    # Python 自动采集与控制参数辨识/整定工具
-└── docs/                            # 算法、自动整定、应用接入手册与架构图
+└── docs/                            # 算法、应用接入手册与架构图
 ```
 
 ---
@@ -78,6 +77,10 @@ stm32 flash -B -m    # 编译并烧录后自动开启 921600 串口监视器
 ### 4. 运行主机 C11 白盒测试
 
 ```bash
+# 运行全部主机白盒测试（含外设守护、驱动、RMUL/RMUC 协议与控制算法）
+./tests/host/run_all_tests.sh
+
+# 单独运行冒烟测试
 ./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c
 ./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c -DREFEREE_MODE_RMUC=1
 ```
@@ -87,7 +90,6 @@ stm32 flash -B -m    # 编译并烧录后自动开启 921600 串口监视器
 ## 文档导航
 
 - [算法原理与数学模型 (`docs/algorithms.md`)](docs/algorithms.md)
-- [系统辨识与自动整定 (`docs/autotune.md`)](docs/autotune.md)
 - [应用层接入与二次开发手册 (`docs/manual-application.md`)](docs/manual-application.md)
 
 ## 开源协议
