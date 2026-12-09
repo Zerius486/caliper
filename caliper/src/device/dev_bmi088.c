@@ -7,7 +7,6 @@
 #include "bsp_pwm.h"
 #include "bsp_spi.h"
 #include "cmsis_os2.h"
-#include "board_config.h"
 
 static void Bmi088DelayMs(uint32_t ms)
 {
@@ -100,7 +99,11 @@ typedef struct
 } Bmi088RegisterConfig;
 
 // 放置于 0 等待周期的 DTCMRAM，加速 1 kHz IMU 与 EKF 矩阵运算
+#if defined(__arm__) || defined(__thumb__)
 Bmi088Object g_bmi088 __attribute__((section(".dtcmram"))) = {0};
+#else
+Bmi088Object g_bmi088 = {0};
+#endif
 
 static const Bmi088RegisterConfig kBmi088AccelConfig[kBmi088AccelConfigCount] =
     {
@@ -154,41 +157,6 @@ void Bmi088ImuConfigInit(Bmi088ImuConfig *config, float dt)
   config->gyro_motion_threshold = kBmi088DefaultGyroMotionThreshold;
 }
 
-/**
- * @brief 选中BMI088加速度计片选
- */
-static void Bmi088AccelSelect(void)
-{
-  HAL_GPIO_WritePin(BMI088_ACCEL_CS_GPIO_Port, BMI088_ACCEL_CS_Pin,
-                    GPIO_PIN_RESET);
-}
-
-/**
- * @brief 释放BMI088加速度计片选
- */
-static void Bmi088AccelDeselect(void)
-{
-  HAL_GPIO_WritePin(BMI088_ACCEL_CS_GPIO_Port, BMI088_ACCEL_CS_Pin,
-                    GPIO_PIN_SET);
-}
-
-/**
- * @brief 选中BMI088陀螺仪片选
- */
-static void Bmi088GyroSelect(void)
-{
-  HAL_GPIO_WritePin(BMI088_GYRO_CS_GPIO_Port, BMI088_GYRO_CS_Pin,
-                    GPIO_PIN_RESET);
-}
-
-/**
- * @brief 释放BMI088陀螺仪片选
- */
-static void Bmi088GyroDeselect(void)
-{
-  HAL_GPIO_WritePin(BMI088_GYRO_CS_GPIO_Port, BMI088_GYRO_CS_Pin, GPIO_PIN_SET);
-}
-
 static void Bmi088GuardDisableHook(void *device_ptr)
 {
   Bmi088Object *bmi088 = (Bmi088Object *)device_ptr;
@@ -198,255 +166,94 @@ static void Bmi088GuardDisableHook(void *device_ptr)
   }
 }
 
-/**
- * @brief 写BMI088寄存器
- * @param hspi SPI句柄
- * @param reg 寄存器地址
- * @param data 写入数据
- */
-static bool Bmi088WriteRegister(SPI_HandleTypeDef *hspi, uint8_t reg,
-                                uint8_t data)
+static void Bmi088SetCs(const Bmi088Object *bmi088, bool is_accel,
+                        GPIO_PinState state)
+{
+  GPIO_TypeDef *port = is_accel ? bmi088->cs_pins.accel_cs_port
+                                : bmi088->cs_pins.gyro_cs_port;
+  uint16_t pin =
+      is_accel ? bmi088->cs_pins.accel_cs_pin : bmi088->cs_pins.gyro_cs_pin;
+  HAL_GPIO_WritePin(port, pin, state);
+}
+
+static bool Bmi088WriteReg(const Bmi088Object *bmi088, bool is_accel,
+                           uint8_t reg, uint8_t data)
 {
   uint8_t tx_data[2] = {reg, data};
   uint8_t rx_data[2] = {0};
-  return SpiTransmitReceiveBlocking(hspi, tx_data, rx_data, sizeof(tx_data),
-                                    kBmi088SpiTimeoutMs) == HAL_OK;
+  Bmi088SetCs(bmi088, is_accel, GPIO_PIN_RESET);
+  bool ok = SpiTransmitReceiveBlocking(bmi088->hspi, tx_data, rx_data,
+                                       sizeof(tx_data),
+                                       kBmi088SpiTimeoutMs) == HAL_OK;
+  Bmi088SetCs(bmi088, is_accel, GPIO_PIN_SET);
+  return ok;
 }
 
-/**
- * @brief 读取陀螺仪寄存器
- * @param hspi SPI句柄
- * @param reg 寄存器地址
- * @return 寄存器值
- */
-static uint8_t Bmi088ReadGyroRegister(SPI_HandleTypeDef *hspi, uint8_t reg)
+static bool Bmi088ReadRegs(const Bmi088Object *bmi088, bool is_accel,
+                           uint8_t reg, uint8_t *data, uint8_t length)
 {
-  uint8_t tx_data[2] = {reg | kBmi088SpiReadMask, kBmi088SpiDummyData};
-  uint8_t rx_data[2] = {0};
-  if (SpiTransmitReceiveBlocking(hspi, tx_data, rx_data, sizeof(tx_data),
-                                 kBmi088SpiTimeoutMs) != HAL_OK)
-  {
-    return 0U;
-  }
-  return rx_data[1];
-}
-
-/**
- * @brief 读取加速度计寄存器
- * @param hspi SPI句柄
- * @param reg 寄存器地址
- * @return 寄存器值
- */
-static uint8_t Bmi088ReadAccelRegister(SPI_HandleTypeDef *hspi, uint8_t reg)
-{
-  uint8_t tx_data[3] = {reg | kBmi088SpiReadMask, kBmi088SpiDummyData,
-                        kBmi088SpiDummyData};
-  uint8_t rx_data[3] = {0};
-  if (SpiTransmitReceiveBlocking(hspi, tx_data, rx_data, sizeof(tx_data),
-                                 kBmi088SpiTimeoutMs) != HAL_OK)
-  {
-    return 0U;
-  }
-  return rx_data[2];
-}
-
-/**
- * @brief 连续突发读取陀螺仪寄存器
- * @param hspi SPI句柄
- * @param reg 起始寄存器地址
- * @param data 输出数据缓冲区
- * @param length 读取长度（<= 15）
- * @return true 表示传输成功
- */
-static bool Bmi088ReadGyroRegisters(SPI_HandleTypeDef *hspi, uint8_t reg,
-                                    uint8_t *data, uint8_t length)
-{
-  if (data == NULL || length == 0U || length > 15U)
+  uint8_t header_len = is_accel ? 2U : 1U;
+  if (data == NULL || length == 0U ||
+      (uint16_t)header_len + (uint16_t)length > 16U)
   {
     return false;
   }
 
   uint8_t tx_data[16];
   uint8_t rx_data[16] = {0};
+  uint16_t total_len = (uint16_t)header_len + (uint16_t)length;
   tx_data[0] = (uint8_t)(reg | kBmi088SpiReadMask);
-  memset(&tx_data[1], kBmi088SpiDummyData, length);
-  if (SpiTransmitReceiveBlocking(hspi, tx_data, rx_data,
-                                 (uint16_t)(length + 1U),
-                                 kBmi088SpiTimeoutMs) != HAL_OK)
+  memset(&tx_data[1], kBmi088SpiDummyData, (size_t)(total_len - 1U));
+
+  Bmi088SetCs(bmi088, is_accel, GPIO_PIN_RESET);
+  bool ok = SpiTransmitReceiveBlocking(bmi088->hspi, tx_data, rx_data,
+                                       total_len, kBmi088SpiTimeoutMs) == HAL_OK;
+  Bmi088SetCs(bmi088, is_accel, GPIO_PIN_SET);
+  if (!ok)
   {
     return false;
   }
-  memcpy(data, &rx_data[1], length);
+  memcpy(data, &rx_data[header_len], length);
   return true;
 }
 
-/**
- * @brief 连续突发读取加速度计寄存器
- * @param hspi SPI句柄
- * @param reg 起始寄存器地址
- * @param data 输出数据缓冲区
- * @param length 读取长度（<= 14）
- * @return true 表示传输成功
- */
-static bool Bmi088ReadAccelRegisters(SPI_HandleTypeDef *hspi, uint8_t reg,
-                                     uint8_t *data, uint8_t length)
+static uint8_t Bmi088ReadReg(const Bmi088Object *bmi088, bool is_accel,
+                             uint8_t reg)
 {
-  if (data == NULL || length == 0U || length > 14U)
-  {
-    return false;
-  }
-
-  uint8_t tx_data[16];
-  uint8_t rx_data[16] = {0};
-  tx_data[0] = (uint8_t)(reg | kBmi088SpiReadMask);
-  memset(&tx_data[1], kBmi088SpiDummyData, (size_t)(length + 1U));
-  if (SpiTransmitReceiveBlocking(hspi, tx_data, rx_data,
-                                 (uint16_t)(length + 2U),
-                                 kBmi088SpiTimeoutMs) != HAL_OK)
-  {
-    return false;
-  }
-  memcpy(data, &rx_data[2], length);
-  return true;
+  uint8_t value = 0U;
+  return Bmi088ReadRegs(bmi088, is_accel, reg, &value, 1U) ? value : 0U;
 }
 
-/**
- * @brief 带片选控制写加速度计寄存器
- */
-static void Bmi088AccelWrite(SPI_HandleTypeDef *hspi, uint8_t reg, uint8_t data)
+static Bmi088Status Bmi088InitSensor(const Bmi088Object *bmi088, bool is_accel,
+                                     uint8_t chip_id_reg, uint8_t chip_id_val,
+                                     uint8_t reset_reg, uint8_t reset_val,
+                                     const Bmi088RegisterConfig *configs,
+                                     uint8_t config_count)
 {
-  Bmi088AccelSelect();
-  (void)Bmi088WriteRegister(hspi, reg, data);
-  Bmi088AccelDeselect();
-}
-
-/**
- * @brief 带片选控制读加速度计寄存器
- */
-static uint8_t Bmi088AccelRead(SPI_HandleTypeDef *hspi, uint8_t reg)
-{
-  Bmi088AccelSelect();
-  uint8_t value = Bmi088ReadAccelRegister(hspi, reg);
-  Bmi088AccelDeselect();
-  return value;
-}
-
-/**
- * @brief 带片选控制连续读加速度计寄存器
- */
-static bool Bmi088AccelReadMulti(SPI_HandleTypeDef *hspi, uint8_t reg,
-                                 uint8_t *data, uint8_t length)
-{
-  Bmi088AccelSelect();
-  bool ok = Bmi088ReadAccelRegisters(hspi, reg, data, length);
-  Bmi088AccelDeselect();
-  return ok;
-}
-
-/**
- * @brief 带片选控制写陀螺仪寄存器
- */
-static void Bmi088GyroWrite(SPI_HandleTypeDef *hspi, uint8_t reg, uint8_t data)
-{
-  Bmi088GyroSelect();
-  (void)Bmi088WriteRegister(hspi, reg, data);
-  Bmi088GyroDeselect();
-}
-
-/**
- * @brief 带片选控制读陀螺仪寄存器
- */
-static uint8_t Bmi088GyroRead(SPI_HandleTypeDef *hspi, uint8_t reg)
-{
-  Bmi088GyroSelect();
-  uint8_t value = Bmi088ReadGyroRegister(hspi, reg);
-  Bmi088GyroDeselect();
-  return value;
-}
-
-/**
- * @brief 带片选控制连续读陀螺仪寄存器
- */
-static bool Bmi088GyroReadMulti(SPI_HandleTypeDef *hspi, uint8_t reg,
-                                uint8_t *data, uint8_t length)
-{
-  Bmi088GyroSelect();
-  bool ok = Bmi088ReadGyroRegisters(hspi, reg, data, length);
-  Bmi088GyroDeselect();
-  return ok;
-}
-
-/**
- * @brief 初始化BMI088加速度计
- * @param hspi SPI句柄
- * @return 初始化状态
- */
-static Bmi088Status Bmi088InitAccel(SPI_HandleTypeDef *hspi)
-{
-  uint8_t chip_id = Bmi088AccelRead(hspi, kBmi088AccelChipIdReg);
+  (void)Bmi088ReadReg(bmi088, is_accel, chip_id_reg);
   Bmi088DelayMs(kBmi088ComWaitMs);
-  chip_id = Bmi088AccelRead(hspi, kBmi088AccelChipIdReg);
+  (void)Bmi088ReadReg(bmi088, is_accel, chip_id_reg);
   Bmi088DelayMs(kBmi088ComWaitMs);
 
-  Bmi088AccelWrite(hspi, kBmi088AccelSoftResetReg, kBmi088AccelSoftReset);
+  (void)Bmi088WriteReg(bmi088, is_accel, reset_reg, reset_val);
   Bmi088DelayMs(kBmi088LongDelayMs);
 
-  chip_id = Bmi088AccelRead(hspi, kBmi088AccelChipIdReg);
+  (void)Bmi088ReadReg(bmi088, is_accel, chip_id_reg);
   Bmi088DelayMs(kBmi088ComWaitMs);
-  chip_id = Bmi088AccelRead(hspi, kBmi088AccelChipIdReg);
+  uint8_t chip_id = Bmi088ReadReg(bmi088, is_accel, chip_id_reg);
   Bmi088DelayMs(kBmi088ComWaitMs);
-  if (chip_id != kBmi088AccelChipIdValue)
+  if (chip_id != chip_id_val)
   {
     return kBmi088NoSensor;
   }
 
-  for (uint8_t i = 0; i < kBmi088AccelConfigCount; i++)
+  for (uint8_t i = 0; i < config_count; i++)
   {
-    Bmi088AccelWrite(hspi, kBmi088AccelConfig[i].reg,
-                     kBmi088AccelConfig[i].value);
+    (void)Bmi088WriteReg(bmi088, is_accel, configs[i].reg, configs[i].value);
     Bmi088DelayMs(kBmi088ComWaitMs);
-    if (Bmi088AccelRead(hspi, kBmi088AccelConfig[i].reg) !=
-        kBmi088AccelConfig[i].value)
+    if (Bmi088ReadReg(bmi088, is_accel, configs[i].reg) != configs[i].value)
     {
-      return kBmi088AccelConfig[i].error;
-    }
-  }
-
-  return kBmi088NoError;
-}
-
-/**
- * @brief 初始化BMI088陀螺仪
- * @param hspi SPI句柄
- * @return 初始化状态
- */
-static Bmi088Status Bmi088InitGyro(SPI_HandleTypeDef *hspi)
-{
-  uint8_t chip_id = Bmi088GyroRead(hspi, kBmi088GyroChipIdReg);
-  Bmi088DelayMs(kBmi088ComWaitMs);
-  chip_id = Bmi088GyroRead(hspi, kBmi088GyroChipIdReg);
-  Bmi088DelayMs(kBmi088ComWaitMs);
-
-  Bmi088GyroWrite(hspi, kBmi088GyroSoftResetReg, kBmi088GyroSoftReset);
-  Bmi088DelayMs(kBmi088LongDelayMs);
-
-  chip_id = Bmi088GyroRead(hspi, kBmi088GyroChipIdReg);
-  Bmi088DelayMs(kBmi088ComWaitMs);
-  chip_id = Bmi088GyroRead(hspi, kBmi088GyroChipIdReg);
-  Bmi088DelayMs(kBmi088ComWaitMs);
-  if (chip_id != kBmi088GyroChipIdValue)
-  {
-    return kBmi088NoSensor;
-  }
-
-  for (uint8_t i = 0; i < kBmi088GyroConfigCount; i++)
-  {
-    Bmi088GyroWrite(hspi, kBmi088GyroConfig[i].reg, kBmi088GyroConfig[i].value);
-    Bmi088DelayMs(kBmi088ComWaitMs);
-    if (Bmi088GyroRead(hspi, kBmi088GyroConfig[i].reg) !=
-        kBmi088GyroConfig[i].value)
-    {
-      return kBmi088GyroConfig[i].error;
+      return configs[i].error;
     }
   }
 
@@ -475,82 +282,47 @@ static float Bmi088VectorNorm3(const float vector[3])
                vector[2] * vector[2]);
 }
 
-/**
- * @brief 通过安装矩阵修正三轴数据
- * @param matrix 3x3安装矩阵
- * @param input 输入三轴数据
- * @param output 输出三轴数据
- */
-static void Bmi088ApplyInstallMatrix(const float matrix[9],
-                                     const float input[3], float output[3])
+static void Bmi088Mat3MulVec(const float m[9], const float in[3], float out[3])
 {
-  float temp[3] = {0.0f, 0.0f, 0.0f};
-
-  for (uint8_t row = 0; row < 3U; row++)
+  float temp[3];
+  for (uint8_t r = 0U; r < 3U; ++r)
   {
-    temp[row] = matrix[row * 3U + 0U] * input[0] +
-                matrix[row * 3U + 1U] * input[1] +
-                matrix[row * 3U + 2U] * input[2];
+    temp[r] =
+        m[r * 3U + 0U] * in[0] + m[r * 3U + 1U] * in[1] + m[r * 3U + 2U] * in[2];
   }
-  memcpy(output, temp, sizeof(temp));
+  memcpy(out, temp, sizeof(temp));
 }
 
-/**
- * @brief 将机体系向量转换到地面系
- * @param euler 当前欧拉角
- * @param body_vector 机体系向量
- * @param earth_vector 地面系向量
- */
-static void Bmi088BodyToEarth(const Euler *euler, const float body_vector[3],
-                              float earth_vector[3])
+static void Bmi088Mat3TransMulVec(const float m[9], const float in[3],
+                                   float out[3])
 {
-  float sin_roll = sinf(euler->roll);
-  float cos_roll = cosf(euler->roll);
-  float sin_pitch = sinf(euler->pitch);
-  float cos_pitch = cosf(euler->pitch);
-  float sin_yaw = sinf(euler->yaw);
-  float cos_yaw = cosf(euler->yaw);
-
-  earth_vector[0] =
-      cos_yaw * cos_pitch * body_vector[0] +
-      (cos_yaw * sin_pitch * sin_roll - sin_yaw * cos_roll) * body_vector[1] +
-      (cos_yaw * sin_pitch * cos_roll + sin_yaw * sin_roll) * body_vector[2];
-  earth_vector[1] =
-      sin_yaw * cos_pitch * body_vector[0] +
-      (sin_yaw * sin_pitch * sin_roll + cos_yaw * cos_roll) * body_vector[1] +
-      (sin_yaw * sin_pitch * cos_roll - cos_yaw * sin_roll) * body_vector[2];
-  earth_vector[2] = -sin_pitch * body_vector[0] +
-                    cos_pitch * sin_roll * body_vector[1] +
-                    cos_pitch * cos_roll * body_vector[2];
+  float temp[3];
+  for (uint8_t c = 0U; c < 3U; ++c)
+  {
+    temp[c] = m[0U * 3U + c] * in[0] + m[1U * 3U + c] * in[1] +
+              m[2U * 3U + c] * in[2];
+  }
+  memcpy(out, temp, sizeof(temp));
 }
 
-/**
- * @brief 将地面系向量转换到机体系
- * @param euler 当前欧拉角
- * @param earth_vector 地面系向量
- * @param body_vector 机体系向量
- */
-static void Bmi088EarthToBody(const Euler *euler, const float earth_vector[3],
-                              float body_vector[3])
+static void Bmi088BuildRotationMatrix(const Euler *euler, float r[9])
 {
-  float sin_roll = sinf(euler->roll);
-  float cos_roll = cosf(euler->roll);
-  float sin_pitch = sinf(euler->pitch);
-  float cos_pitch = cosf(euler->pitch);
-  float sin_yaw = sinf(euler->yaw);
-  float cos_yaw = cosf(euler->yaw);
+  const float sr = sinf(euler->roll);
+  const float cr = cosf(euler->roll);
+  const float sp = sinf(euler->pitch);
+  const float cp = cosf(euler->pitch);
+  const float sy = sinf(euler->yaw);
+  const float cy = cosf(euler->yaw);
 
-  body_vector[0] = cos_yaw * cos_pitch * earth_vector[0] +
-                   sin_yaw * cos_pitch * earth_vector[1] -
-                   sin_pitch * earth_vector[2];
-  body_vector[1] =
-      (cos_yaw * sin_pitch * sin_roll - sin_yaw * cos_roll) * earth_vector[0] +
-      (sin_yaw * sin_pitch * sin_roll + cos_yaw * cos_roll) * earth_vector[1] +
-      cos_pitch * sin_roll * earth_vector[2];
-  body_vector[2] =
-      (cos_yaw * sin_pitch * cos_roll + sin_yaw * sin_roll) * earth_vector[0] +
-      (sin_yaw * sin_pitch * cos_roll - cos_yaw * sin_roll) * earth_vector[1] +
-      cos_pitch * cos_roll * earth_vector[2];
+  r[0] = cy * cp;
+  r[1] = cy * sp * sr - sy * cr;
+  r[2] = cy * sp * cr + sy * sr;
+  r[3] = sy * cp;
+  r[4] = sy * sp * sr + cy * cr;
+  r[5] = sy * sp * cr - cy * sr;
+  r[6] = -sp;
+  r[7] = cp * sr;
+  r[8] = cp * cr;
 }
 
 /**
@@ -560,8 +332,7 @@ static void Bmi088EarthToBody(const Euler *euler, const float earth_vector[3],
 static bool Bmi088ReadRawAccel(Bmi088Object *bmi088)
 {
   uint8_t data[6] = {0};
-  if (!Bmi088AccelReadMulti(bmi088->hspi, kBmi088AccelXoutLReg, data,
-                            sizeof(data)))
+  if (!Bmi088ReadRegs(bmi088, true, kBmi088AccelXoutLReg, data, sizeof(data)))
   {
     return false;
   }
@@ -578,8 +349,7 @@ static bool Bmi088ReadRawAccel(Bmi088Object *bmi088)
 static bool Bmi088ReadRawGyro(Bmi088Object *bmi088)
 {
   uint8_t data[8] = {0};
-  if (!Bmi088GyroReadMulti(bmi088->hspi, kBmi088GyroChipIdReg, data,
-                           sizeof(data)) ||
+  if (!Bmi088ReadRegs(bmi088, false, kBmi088GyroChipIdReg, data, sizeof(data)) ||
       data[0] != kBmi088GyroChipIdValue)
   {
     return false;
@@ -600,7 +370,7 @@ static bool Bmi088ReadRawTemperature(Bmi088Object *bmi088)
   uint8_t data[2] = {0};
   int16_t temperature = 0;
 
-  if (!Bmi088AccelReadMulti(bmi088->hspi, kBmi088TempMReg, data, sizeof(data)))
+  if (!Bmi088ReadRegs(bmi088, true, kBmi088TempMReg, data, sizeof(data)))
   {
     return false;
   }
@@ -636,10 +406,10 @@ static void Bmi088UpdateScaledData(Bmi088Object *bmi088)
  */
 static void Bmi088UpdateCorrectedData(Bmi088Object *bmi088)
 {
-  Bmi088ApplyInstallMatrix(bmi088->install_matrix, bmi088->accel,
-                           bmi088->corrected_accel);
-  Bmi088ApplyInstallMatrix(bmi088->install_matrix, bmi088->gyro,
-                           bmi088->corrected_gyro);
+  Bmi088Mat3MulVec(bmi088->install_matrix, bmi088->accel,
+                   bmi088->corrected_accel);
+  Bmi088Mat3MulVec(bmi088->install_matrix, bmi088->gyro,
+                   bmi088->corrected_gyro);
 }
 
 /**
@@ -648,12 +418,13 @@ static void Bmi088UpdateCorrectedData(Bmi088Object *bmi088)
  */
 static void Bmi088UpdateMotionAccel(Bmi088Object *bmi088)
 {
+  float r[9];
   float gravity_earth[3] = {0.0f, 0.0f, bmi088->imu_ekf.gravity};
   float gravity_body[3] = {0.0f, 0.0f, 0.0f};
-  float motion_body_raw[3] = {0.0f, 0.0f, 0.0f};
   float alpha = 1.0f;
 
-  Bmi088EarthToBody(&bmi088->euler, gravity_earth, gravity_body);
+  Bmi088BuildRotationMatrix(&bmi088->euler, r);
+  Bmi088Mat3TransMulVec(r, gravity_earth, gravity_body);
   if (bmi088->motion_accel_lpf > 0.0f && bmi088->imu_ekf.dt > 0.0f)
   {
     alpha =
@@ -662,13 +433,11 @@ static void Bmi088UpdateMotionAccel(Bmi088Object *bmi088)
 
   for (uint8_t i = 0; i < 3U; i++)
   {
-    motion_body_raw[i] = bmi088->com_accel[i] - gravity_body[i];
+    float motion_body_raw = bmi088->com_accel[i] - gravity_body[i];
     bmi088->motion_accel_body[i] =
-        alpha * motion_body_raw[i] +
-        (1.0f - alpha) * bmi088->motion_accel_body[i];
+        alpha * motion_body_raw + (1.0f - alpha) * bmi088->motion_accel_body[i];
   }
-  Bmi088BodyToEarth(&bmi088->euler, bmi088->motion_accel_body,
-                    bmi088->motion_accel_earth);
+  Bmi088Mat3MulVec(r, bmi088->motion_accel_body, bmi088->motion_accel_earth);
 }
 
 /**
@@ -718,15 +487,19 @@ static void Bmi088InitEulerFromAccel(Bmi088Object *bmi088,
  * @param hspi SPI句柄
  * @return 初始化状态
  */
-Bmi088Status Bmi088Init(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi)
+Bmi088Status Bmi088Init(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
+                        const Bmi088SpiPins *cs_pins)
 {
-  if (bmi088 == NULL || hspi == NULL)
+  if (bmi088 == NULL || hspi == NULL || cs_pins == NULL ||
+      cs_pins->accel_cs_port == NULL || cs_pins->gyro_cs_port == NULL)
   {
     return kBmi088NoSensor;
   }
 
+  Bmi088SpiPins pins_copy = *cs_pins;
   memset(bmi088, 0, sizeof(*bmi088));
   bmi088->hspi = hspi;
+  bmi088->cs_pins = pins_copy;
   bmi088->accel_range = kBmi088AccelRange6g;
   bmi088->gyro_range = kBmi088GyroRange2000Dps;
   bmi088->accel_sensitivity = kBmi088AccelSensitivity6g;
@@ -747,17 +520,23 @@ Bmi088Status Bmi088Init(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi)
   PeripheralGuardInit(&bmi088->guard, "bmi088", kPeripheralTypeImu,
                       kPeripheralDefaultTimeoutImuMs, bmi088, &ops);
 
-  Bmi088AccelDeselect();
-  Bmi088GyroDeselect();
+  Bmi088SetCs(bmi088, true, GPIO_PIN_SET);
+  Bmi088SetCs(bmi088, false, GPIO_PIN_SET);
 
-  bmi088->status = Bmi088InitAccel(hspi);
+  bmi088->status = Bmi088InitSensor(
+      bmi088, true, kBmi088AccelChipIdReg, kBmi088AccelChipIdValue,
+      kBmi088AccelSoftResetReg, kBmi088AccelSoftReset, kBmi088AccelConfig,
+      kBmi088AccelConfigCount);
   if (bmi088->status != kBmi088NoError)
   {
     PeripheralGuardTriggerFault(&bmi088->guard, (uint32_t)bmi088->status);
     return bmi088->status;
   }
 
-  bmi088->status = Bmi088InitGyro(hspi);
+  bmi088->status = Bmi088InitSensor(
+      bmi088, false, kBmi088GyroChipIdReg, kBmi088GyroChipIdValue,
+      kBmi088GyroSoftResetReg, kBmi088GyroSoftReset, kBmi088GyroConfig,
+      kBmi088GyroConfigCount);
   if (bmi088->status != kBmi088NoError)
   {
     PeripheralGuardTriggerFault(&bmi088->guard, (uint32_t)bmi088->status);
@@ -809,7 +588,7 @@ Bmi088Status Bmi088ImuInit(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
     return kBmi088NoSensor;
   }
 
-  Bmi088Status status = Bmi088Init(bmi088, hspi);
+  Bmi088Status status = Bmi088Init(bmi088, hspi, &config->cs_pins);
   if (status != kBmi088NoError)
   {
     return status;
@@ -824,7 +603,7 @@ Bmi088Status Bmi088ImuInit(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
   ImuEkfSetQr(&bmi088->imu_ekf, config->q_diag, config->r_diag);
   Bmi088ImuSetInstallMatrix(bmi088, config->install_matrix);
   bmi088->is_imu_enabled = true;
-  bmi088->imu_ekf_status = ARM_MATH_SUCCESS;
+  bmi088->imu_ekf_status = kAlgMatrixOk;
   bmi088->motion_accel_lpf = (config->motion_accel_lpf > 0.0f)
                                  ? config->motion_accel_lpf
                                  : kBmi088DefaultMotionAccelLpf;
@@ -921,7 +700,7 @@ Bmi088Status Bmi088ImuUpdate(Bmi088Object *bmi088)
 
   bmi088->imu_ekf_status =
       ImuEkfStep(&bmi088->imu_ekf, bmi088->corrected_gyro, bmi088->com_accel);
-  if (bmi088->imu_ekf_status != ARM_MATH_SUCCESS)
+  if (bmi088->imu_ekf_status != kAlgMatrixOk)
   {
     bmi088->status = kBmi088ImuEkfUpdateError;
     PeripheralGuardTriggerFault(&bmi088->guard, (uint32_t)bmi088->status);
@@ -958,7 +737,7 @@ void Bmi088ImuReset(Bmi088Object *bmi088)
   LeverArmCompensatorReset(&bmi088->lever_arm);
   bmi088->update_count = 0U;
   bmi088->is_data_ready = false;
-  bmi088->imu_ekf_status = ARM_MATH_SUCCESS;
+  bmi088->imu_ekf_status = kAlgMatrixOk;
 }
 
 /**
@@ -1082,7 +861,11 @@ Bmi088Status Bmi088ImuCalibrate(Bmi088Object *bmi088, uint16_t sample_count,
 
   for (uint16_t sample = 0; sample < sample_count; sample++)
   {
-    (void)Bmi088Update(bmi088);
+    Bmi088Status status = Bmi088Update(bmi088);
+    if (status != kBmi088NoError)
+    {
+      return status;
+    }
     float g_norm = Bmi088VectorNorm3(bmi088->corrected_accel);
 
     if (sample == 0U)

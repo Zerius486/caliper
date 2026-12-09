@@ -12,4 +12,5 @@ typedef struct
 Quaternion QuaternionMultiply(Quaternion q1, Quaternion q2);
 Quaternion QuaternionNormalize(Quaternion q);
 Quaternion EulerToQuaternion(Euler euler);
+Euler QuaternionToEuler(Quaternion q);
 #endif // ALG_QUATERNION_H

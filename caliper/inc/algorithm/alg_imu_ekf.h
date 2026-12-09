@@ -1,7 +1,7 @@
 #ifndef ALG_IMU_EKF_H
 #define ALG_IMU_EKF_H
 #include "alg_euler.h"
-#include "arm_math.h"
+#include "alg_matrix.h"
 
 enum
 {
@@ -16,28 +16,28 @@ typedef struct
   float dt;                        // 采样时间（s）
   float gravity;                   // 重力加速度（m/s²）
   uint8_t is_inited;               // 初始化标志
-  arm_matrix_instance_f32 x;       // 当前状态
-  arm_matrix_instance_f32 x_minus; // 预测状态
-  arm_matrix_instance_f32 p;       // 当前协方差
-  arm_matrix_instance_f32 p_minus; // 预测协方差
-  arm_matrix_instance_f32 f;       // 状态雅可比 F
-  arm_matrix_instance_f32 f_t;     // F 转置
-  arm_matrix_instance_f32 h;       // 观测雅可比 H
-  arm_matrix_instance_f32 h_t;     // H 转置
-  arm_matrix_instance_f32 q;       // 过程噪声
-  arm_matrix_instance_f32 r;       // 观测噪声
-  arm_matrix_instance_f32 k;       // 卡尔曼增益
-  arm_matrix_instance_f32 s;       // 创新协方差
-  arm_matrix_instance_f32 i;       // 单位阵
-  arm_matrix_instance_f32 z;       // 观测向量
-  arm_matrix_instance_f32 z_pred;  // 预测观测
-  arm_matrix_instance_f32 y;       // 创新向量
-  arm_matrix_instance_f32 temp_xx_1;
-  arm_matrix_instance_f32 temp_xx_2;
-  arm_matrix_instance_f32 temp_xz;
-  arm_matrix_instance_f32 temp_zx;
-  arm_matrix_instance_f32 temp_zz;
-  arm_matrix_instance_f32 temp_x1;
+  AlgMatrix x;       // 当前状态
+  AlgMatrix x_minus; // 预测状态
+  AlgMatrix p;       // 当前协方差
+  AlgMatrix p_minus; // 预测协方差
+  AlgMatrix f;       // 状态雅可比 F
+  AlgMatrix f_t;     // F 转置
+  AlgMatrix h;       // 观测雅可比 H
+  AlgMatrix h_t;     // H 转置
+  AlgMatrix q;       // 过程噪声
+  AlgMatrix r;       // 观测噪声
+  AlgMatrix k;       // 卡尔曼增益
+  AlgMatrix s;       // 创新协方差
+  AlgMatrix i;       // 单位阵
+  AlgMatrix z;       // 观测向量
+  AlgMatrix z_pred;  // 预测观测
+  AlgMatrix y;       // 创新向量
+  AlgMatrix temp_xx_1;
+  AlgMatrix temp_xx_2;
+  AlgMatrix temp_xz;
+  AlgMatrix temp_zx;
+  AlgMatrix temp_zz;
+  AlgMatrix temp_x1;
   float x_data[kEkfImuStateSize];
   float x_minus_data[kEkfImuStateSize];
   float p_data[kEkfImuStateSize * kEkfImuStateSize];
@@ -67,8 +67,9 @@ void ImuEkfReset(ImuEkfObject *ekf);
 void ImuEkfSetQr(ImuEkfObject *ekf, const float q_diag[kEkfImuStateSize],
                  const float r_diag[kEkfImuMeasSize]);
 void ImuEkfSetEuler(ImuEkfObject *ekf, float roll, float pitch, float yaw);
-arm_status ImuEkfStep(ImuEkfObject *ekf, const float gyro[kEkfImuInputSize],
-                      const float accel[kEkfImuMeasSize]);
+AlgMatrixStatus ImuEkfStep(ImuEkfObject *ekf,
+                           const float gyro[kEkfImuInputSize],
+                           const float accel[kEkfImuMeasSize]);
 void ImuEkfGetEuler(const ImuEkfObject *ekf, float *roll, float *pitch,
                     float *yaw);
 void ImuEkfGetGyroBias(const ImuEkfObject *ekf, float bias[kEkfImuInputSize]);

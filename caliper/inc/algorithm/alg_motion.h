@@ -32,13 +32,6 @@ typedef struct
   bool has_sample;          // 已初始化
 } SteerSetpoint;
 
-// 电机功率模型，功率为max(k_i*i*i + k_w*omega*i, 0)
-typedef struct
-{
-  float copper_loss;     // 电流平方损耗系数（W/A²）
-  float torque_constant; // 转矩常数（N·m/A）
-} MotorPowerModel;
-
 // IMU刚体杆臂效应补偿器（d为机体系下由IMU指向质心COM的向量）
 typedef struct
 {
@@ -89,10 +82,6 @@ void SteerSetpointUpdate(SteerSetpoint *setpoint, Chassis *chassis,
                          float switch_hysteresis, float sampling_time);
 void SteerSpeedCorrect(const ChassisState *target, const float angle[4],
                        float angle_scale, float speed[4]);
-float MotorPowerScale(const MotorPowerModel *model, const float *current,
-                      const float *omega, unsigned int count, float budget);
-float MotorPowerEstimate(const MotorPowerModel *model, const float *current,
-                         const float *omega, unsigned int count, float scale);
 bool ChassisEstimateVelocity(const Chassis *chassis, const float speed[4],
                              const float angle[4], float gyro_omega,
                              float gyro_weight, ChassisVelocity *velocity,

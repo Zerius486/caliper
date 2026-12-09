@@ -172,35 +172,34 @@ int8_t ImuEkfInit(ImuEkfObject *ekf, float dt, float gravity)
   memset(ekf, 0, sizeof(*ekf));
   ekf->dt = dt;
   ekf->gravity = (gravity > 0.0f) ? gravity : 9.81f;
-  arm_mat_init_f32(&ekf->x, kEkfImuStateSize, 1U, ekf->x_data);
-  arm_mat_init_f32(&ekf->x_minus, kEkfImuStateSize, 1U, ekf->x_minus_data);
-  arm_mat_init_f32(&ekf->p, kEkfImuStateSize, kEkfImuStateSize, ekf->p_data);
-  arm_mat_init_f32(&ekf->p_minus, kEkfImuStateSize, kEkfImuStateSize,
-                   ekf->p_minus_data);
-  arm_mat_init_f32(&ekf->f, kEkfImuStateSize, kEkfImuStateSize, ekf->f_data);
-  arm_mat_init_f32(&ekf->f_t, kEkfImuStateSize, kEkfImuStateSize,
-                   ekf->f_t_data);
-  arm_mat_init_f32(&ekf->h, kEkfImuMeasSize, kEkfImuStateSize, ekf->h_data);
-  arm_mat_init_f32(&ekf->h_t, kEkfImuStateSize, kEkfImuMeasSize, ekf->h_t_data);
-  arm_mat_init_f32(&ekf->q, kEkfImuStateSize, kEkfImuStateSize, ekf->q_data);
-  arm_mat_init_f32(&ekf->r, kEkfImuMeasSize, kEkfImuMeasSize, ekf->r_data);
-  arm_mat_init_f32(&ekf->k, kEkfImuStateSize, kEkfImuMeasSize, ekf->k_data);
-  arm_mat_init_f32(&ekf->s, kEkfImuMeasSize, kEkfImuMeasSize, ekf->s_data);
-  arm_mat_init_f32(&ekf->i, kEkfImuStateSize, kEkfImuStateSize, ekf->i_data);
-  arm_mat_init_f32(&ekf->z, kEkfImuMeasSize, 1U, ekf->z_data);
-  arm_mat_init_f32(&ekf->z_pred, kEkfImuMeasSize, 1U, ekf->z_pred_data);
-  arm_mat_init_f32(&ekf->y, kEkfImuMeasSize, 1U, ekf->y_data);
-  arm_mat_init_f32(&ekf->temp_xx_1, kEkfImuStateSize, kEkfImuStateSize,
-                   ekf->temp_xx_1_data);
-  arm_mat_init_f32(&ekf->temp_xx_2, kEkfImuStateSize, kEkfImuStateSize,
-                   ekf->temp_xx_2_data);
-  arm_mat_init_f32(&ekf->temp_xz, kEkfImuStateSize, kEkfImuMeasSize,
-                   ekf->temp_xz_data);
-  arm_mat_init_f32(&ekf->temp_zx, kEkfImuMeasSize, kEkfImuStateSize,
-                   ekf->temp_zx_data);
-  arm_mat_init_f32(&ekf->temp_zz, kEkfImuMeasSize, kEkfImuMeasSize,
-                   ekf->temp_zz_data);
-  arm_mat_init_f32(&ekf->temp_x1, kEkfImuStateSize, 1U, ekf->temp_x1_data);
+  AlgMatrixInit(&ekf->x, kEkfImuStateSize, 1U, ekf->x_data);
+  AlgMatrixInit(&ekf->x_minus, kEkfImuStateSize, 1U, ekf->x_minus_data);
+  AlgMatrixInit(&ekf->p, kEkfImuStateSize, kEkfImuStateSize, ekf->p_data);
+  AlgMatrixInit(&ekf->p_minus, kEkfImuStateSize, kEkfImuStateSize,
+                ekf->p_minus_data);
+  AlgMatrixInit(&ekf->f, kEkfImuStateSize, kEkfImuStateSize, ekf->f_data);
+  AlgMatrixInit(&ekf->f_t, kEkfImuStateSize, kEkfImuStateSize, ekf->f_t_data);
+  AlgMatrixInit(&ekf->h, kEkfImuMeasSize, kEkfImuStateSize, ekf->h_data);
+  AlgMatrixInit(&ekf->h_t, kEkfImuStateSize, kEkfImuMeasSize, ekf->h_t_data);
+  AlgMatrixInit(&ekf->q, kEkfImuStateSize, kEkfImuStateSize, ekf->q_data);
+  AlgMatrixInit(&ekf->r, kEkfImuMeasSize, kEkfImuMeasSize, ekf->r_data);
+  AlgMatrixInit(&ekf->k, kEkfImuStateSize, kEkfImuMeasSize, ekf->k_data);
+  AlgMatrixInit(&ekf->s, kEkfImuMeasSize, kEkfImuMeasSize, ekf->s_data);
+  AlgMatrixInit(&ekf->i, kEkfImuStateSize, kEkfImuStateSize, ekf->i_data);
+  AlgMatrixInit(&ekf->z, kEkfImuMeasSize, 1U, ekf->z_data);
+  AlgMatrixInit(&ekf->z_pred, kEkfImuMeasSize, 1U, ekf->z_pred_data);
+  AlgMatrixInit(&ekf->y, kEkfImuMeasSize, 1U, ekf->y_data);
+  AlgMatrixInit(&ekf->temp_xx_1, kEkfImuStateSize, kEkfImuStateSize,
+                ekf->temp_xx_1_data);
+  AlgMatrixInit(&ekf->temp_xx_2, kEkfImuStateSize, kEkfImuStateSize,
+                ekf->temp_xx_2_data);
+  AlgMatrixInit(&ekf->temp_xz, kEkfImuStateSize, kEkfImuMeasSize,
+                ekf->temp_xz_data);
+  AlgMatrixInit(&ekf->temp_zx, kEkfImuMeasSize, kEkfImuStateSize,
+                ekf->temp_zx_data);
+  AlgMatrixInit(&ekf->temp_zz, kEkfImuMeasSize, kEkfImuMeasSize,
+                ekf->temp_zz_data);
+  AlgMatrixInit(&ekf->temp_x1, kEkfImuStateSize, 1U, ekf->temp_x1_data);
   EkfSetIdentity(ekf->i_data, kEkfImuStateSize);
   EkfInitCovariance(ekf->p_data);
   memset(ekf->q_data, 0, sizeof(ekf->q_data));
@@ -291,43 +290,44 @@ void ImuEkfSetEuler(ImuEkfObject *ekf, float roll, float pitch, float yaw)
  * @param ekf EKF对象指针
  * @param gyro 陀螺仪角速度输入（rad/s）
  * @param accel 加速度输入（m/s²）
- * @return ARM_MATH_SUCCESS表示成功，其他值表示失败
+ * @return kAlgMatrixOk表示成功，其他值表示失败
  */
-arm_status ImuEkfStep(ImuEkfObject *ekf, const float gyro[kEkfImuInputSize],
-                      const float accel[kEkfImuMeasSize])
+AlgMatrixStatus ImuEkfStep(ImuEkfObject *ekf,
+                           const float gyro[kEkfImuInputSize],
+                           const float accel[kEkfImuMeasSize])
 {
-  arm_status status;
+  AlgMatrixStatus status;
   uint8_t i;
   if ((ekf == NULL) || (gyro == NULL) || (accel == NULL) ||
       (ekf->is_inited == 0U))
   {
-    return ARM_MATH_ARGUMENT_ERROR;
+    return kAlgMatrixArgError;
   }
   for (i = 0; i < kEkfImuInputSize; i++)
   {
     if (!isfinite(gyro[i]) || !isfinite(accel[i]))
     {
-      return ARM_MATH_ARGUMENT_ERROR;
+      return kAlgMatrixArgError;
     }
   }
   EkfPredictModelAndJacobian(ekf, gyro);
-  status = arm_mat_trans_f32(&ekf->f, &ekf->f_t);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixTrans(&ekf->f, &ekf->f_t);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->f, &ekf->p, &ekf->temp_xx_1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->f, &ekf->p, &ekf->temp_xx_1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->temp_xx_1, &ekf->f_t, &ekf->p_minus);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->temp_xx_1, &ekf->f_t, &ekf->p_minus);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_add_f32(&ekf->p_minus, &ekf->q, &ekf->p_minus);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixAdd(&ekf->p_minus, &ekf->q, &ekf->p_minus);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
@@ -343,7 +343,7 @@ arm_status ImuEkfStep(ImuEkfObject *ekf, const float gyro[kEkfImuInputSize],
     ekf->corrected_gyro_data[0] = gyro[0] - ekf->x_data[3];
     ekf->corrected_gyro_data[1] = gyro[1] - ekf->x_data[4];
     ekf->corrected_gyro_data[2] = gyro[2] - ekf->x_data[5];
-    return ARM_MATH_SUCCESS;
+    return kAlgMatrixOk;
   }
   float norm_ratio = norm_err / (0.15f * ekf->gravity);
   float r_scale = 1.0f + 10.0f * norm_ratio * norm_ratio;
@@ -353,18 +353,18 @@ arm_status ImuEkfStep(ImuEkfObject *ekf, const float gyro[kEkfImuInputSize],
   {
     ekf->z_data[i] = accel[i];
   }
-  status = arm_mat_trans_f32(&ekf->h, &ekf->h_t);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixTrans(&ekf->h, &ekf->h_t);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->h, &ekf->p_minus, &ekf->temp_zx);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->h, &ekf->p_minus, &ekf->temp_zx);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->temp_zx, &ekf->h_t, &ekf->s);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->temp_zx, &ekf->h_t, &ekf->s);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
@@ -372,33 +372,33 @@ arm_status ImuEkfStep(ImuEkfObject *ekf, const float gyro[kEkfImuInputSize],
   {
     ekf->s_data[i] += r_scale * ekf->r_data[i];
   }
-  status = arm_mat_inverse_f32(&ekf->s, &ekf->temp_zz);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixInverse(&ekf->s, &ekf->temp_zz);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->p_minus, &ekf->h_t, &ekf->temp_xz);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->p_minus, &ekf->h_t, &ekf->temp_xz);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->temp_xz, &ekf->temp_zz, &ekf->k);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->temp_xz, &ekf->temp_zz, &ekf->k);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_sub_f32(&ekf->z, &ekf->z_pred, &ekf->y);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixSub(&ekf->z, &ekf->z_pred, &ekf->y);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->k, &ekf->y, &ekf->temp_x1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->k, &ekf->y, &ekf->temp_x1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_add_f32(&ekf->x_minus, &ekf->temp_x1, &ekf->x);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixAdd(&ekf->x_minus, &ekf->temp_x1, &ekf->x);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
@@ -407,33 +407,33 @@ arm_status ImuEkfStep(ImuEkfObject *ekf, const float gyro[kEkfImuInputSize],
   ekf->x_data[2] = MathWrapPi(ekf->x_data[2]);
 
   // Joseph 形式协方差更新：P = (I - K H) P^- (I - K H)^T + K (r_scale * R) K^T
-  status = arm_mat_mult_f32(&ekf->k, &ekf->h, &ekf->temp_xx_1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->k, &ekf->h, &ekf->temp_xx_1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_sub_f32(&ekf->i, &ekf->temp_xx_1, &ekf->temp_xx_2);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixSub(&ekf->i, &ekf->temp_xx_1, &ekf->temp_xx_2);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->temp_xx_2, &ekf->p_minus, &ekf->temp_xx_1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->temp_xx_2, &ekf->p_minus, &ekf->temp_xx_1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_trans_f32(&ekf->temp_xx_2, &ekf->f_t);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixTrans(&ekf->temp_xx_2, &ekf->f_t);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->temp_xx_1, &ekf->f_t, &ekf->p);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->temp_xx_1, &ekf->f_t, &ekf->p);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->k, &ekf->r, &ekf->temp_xz);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->k, &ekf->r, &ekf->temp_xz);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
@@ -441,18 +441,18 @@ arm_status ImuEkfStep(ImuEkfObject *ekf, const float gyro[kEkfImuInputSize],
   {
     ekf->temp_xz_data[i] *= r_scale;
   }
-  status = arm_mat_trans_f32(&ekf->k, &ekf->temp_zx);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixTrans(&ekf->k, &ekf->temp_zx);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&ekf->temp_xz, &ekf->temp_zx, &ekf->temp_xx_1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&ekf->temp_xz, &ekf->temp_zx, &ekf->temp_xx_1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_add_f32(&ekf->p, &ekf->temp_xx_1, &ekf->temp_xx_2);
-  if (status == ARM_MATH_SUCCESS)
+  status = AlgMatrixAdd(&ekf->p, &ekf->temp_xx_1, &ekf->temp_xx_2);
+  if (status == kAlgMatrixOk)
   {
     memcpy(ekf->p_data, ekf->temp_xx_2_data, sizeof(ekf->p_data));
     EkfNormalizeCovariance(ekf->p_data);

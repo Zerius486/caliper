@@ -14,6 +14,4 @@ typedef struct
   float pitch_rate; // 俯仰角速度（rad/s）
   float yaw_rate;   // 偏航角速度（rad/s）
 } EulerRate;
-#include "alg_quaternion.h"
-Euler QuaternionToEuler(Quaternion q);
 #endif // ALG_EULER_H

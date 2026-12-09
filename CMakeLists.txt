@@ -49,38 +49,6 @@ target_compile_options(FreeRTOS PRIVATE
     $<$<CONFIG:Release>:-O2 -g0>
 )
 
-# CMSIS-DSP static library
-file(GLOB_RECURSE CMSIS_DSP_SOURCES CONFIGURE_DEPENDS
-    "third_party/cmsis_dsp/Source/BasicMathFunctions/*.c"
-    "third_party/cmsis_dsp/Source/CommonTables/*.c"
-    "third_party/cmsis_dsp/Source/ComplexMathFunctions/*.c"
-    "third_party/cmsis_dsp/Source/ControllerFunctions/*.c"
-    "third_party/cmsis_dsp/Source/FastMathFunctions/*.c"
-    "third_party/cmsis_dsp/Source/FilteringFunctions/*.c"
-    "third_party/cmsis_dsp/Source/MatrixFunctions/*.c"
-    "third_party/cmsis_dsp/Source/StatisticsFunctions/*.c"
-    "third_party/cmsis_dsp/Source/SupportFunctions/*.c"
-    "third_party/cmsis_dsp/Source/TransformFunctions/*.c"
-)
-add_library(CMSIS_DSP STATIC ${CMSIS_DSP_SOURCES})
-target_include_directories(CMSIS_DSP PUBLIC
-    "third_party/cmsis_dsp/Include"
-    "third_party/cmsis_dsp/PrivateInclude"
-)
-target_link_libraries(CMSIS_DSP PUBLIC stm32_bsp)
-target_compile_definitions(CMSIS_DSP PUBLIC
-    ARM_MATH_CM7
-    ARM_MATH_MATRIX_CHECK
-    ARM_MATH_ROUNDING
-)
-target_compile_options(CMSIS_DSP PRIVATE
-    ${STM32_TARGET_FLAGS}
-    -fdata-sections
-    -ffunction-sections
-    $<$<CONFIG:Debug>:-O0 -g3>
-    $<$<CONFIG:Release>:-O2 -g0>
-)
-
 # Application, Device, Algorithm, BSP, and Board sources
 file(GLOB_RECURSE CALIPER_SOURCES CONFIGURE_DEPENDS
     "board/*.c"
@@ -102,7 +70,6 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
 )
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE
     FreeRTOS
-    CMSIS_DSP
 )
 
 stm32_configure_target(${CMAKE_PROJECT_NAME})

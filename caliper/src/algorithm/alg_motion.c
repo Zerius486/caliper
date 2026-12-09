@@ -296,71 +296,6 @@ void SteerSpeedCorrect(const ChassisState *target, const float angle[4],
 }
 
 /**
- * @brief 按电机模型计算非回馈功率
- * @param model 各电机功率模型
- * @param current 电流数组（A）
- * @param omega 转子角速度数组（rad/s）
- * @param count 电机数量
- * @param scale 电流缩放比例
- * @return 总功率（W）
- */
-float MotorPowerEstimate(const MotorPowerModel *model, const float *current,
-                         const float *omega, unsigned int count, float scale)
-{
-  if (model == NULL || current == NULL || omega == NULL || !isfinite(scale))
-  {
-    return 0.0f;
-  }
-  float power = 0.0f;
-  for (unsigned int i = 0; i < count; i++)
-  {
-    float value = current[i] * scale;
-    power += fmaxf(model[i].copper_loss * value * value +
-                       model[i].torque_constant * omega[i] * value,
-                   0.0f);
-  }
-  return power;
-}
-
-/**
- * @brief 计算满足功率预算的统一电流缩放比例
- * @param model 各电机模型
- * @param current 电流数组（A）
- * @param omega 转子角速度数组（rad/s）
- * @param count 电机数量
- * @param budget 可用功率（W）
- * @return 电流缩放比例，范围[0,1]
- */
-float MotorPowerScale(const MotorPowerModel *model, const float *current,
-                      const float *omega, unsigned int count, float budget)
-{
-  if (model == NULL || current == NULL || omega == NULL || !isfinite(budget) ||
-      budget <= 0.0f)
-  {
-    return 0.0f;
-  }
-  if (MotorPowerEstimate(model, current, omega, count, 1.0f) <= budget)
-  {
-    return 1.0f;
-  }
-  float low = 0.0f;
-  float high = 1.0f;
-  for (int i = 0; i < 24; i++)
-  {
-    float mid = (low + high) / 2.0f;
-    if (MotorPowerEstimate(model, current, omega, count, mid) <= budget)
-    {
-      low = mid;
-    }
-    else
-    {
-      high = mid;
-    }
-  }
-  return low;
-}
-
-/**
  * @brief 从四轮反馈和可选陀螺仪约束估计车体速度
  * @param chassis 底盘几何及构型
  * @param speed 四轮线速度（m/s），使用构型定义的正向
@@ -795,7 +730,7 @@ float ChassisSpeedKfUpdate(ChassisSpeedKf *speed_kf, float wheel_velocity,
                     : (speed_kf->velocity +
                        speed_kf->acceleration * speed_kf->config.sampling_time);
   float z[2] = {z_vel, accel_imu};
-  if (KfStep(&speed_kf->kf, NULL, z) == ARM_MATH_SUCCESS)
+  if (KfStep(&speed_kf->kf, NULL, z) == kAlgMatrixOk)
   {
     speed_kf->velocity = speed_kf->kf.xhat_data[0];
     speed_kf->acceleration = speed_kf->kf.xhat_data[1];

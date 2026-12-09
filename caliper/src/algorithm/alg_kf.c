@@ -4,8 +4,6 @@
 #include <stdbool.h>
 #include <string.h>
 
-#include "arm_math.h"
-
 static bool KfVectorFinite(const float *vec, uint8_t size)
 {
   for (uint8_t i = 0U; i < size; ++i)
@@ -133,29 +131,29 @@ int8_t KfInit(KfObject *kf, uint8_t xhat_size, uint8_t u_size, uint8_t z_size,
   KF_ALLOC(kf->temp_x1_data, xhat_size);
   KF_ALLOC(kf->temp_z1_data, z_size);
 #undef KF_ALLOC
-  arm_mat_init_f32(&kf->xhat, xhat_size, 1U, kf->xhat_data);
-  arm_mat_init_f32(&kf->xhat_minus, xhat_size, 1U, kf->xhat_minus_data);
-  arm_mat_init_f32(&kf->u, u_size > 0U ? u_size : 1U, 1U, kf->u_data);
-  arm_mat_init_f32(&kf->z, z_size, 1U, kf->z_data);
-  arm_mat_init_f32(&kf->k, xhat_size, z_size, kf->k_data);
-  arm_mat_init_f32(&kf->p, xhat_size, xhat_size, kf->p_data);
-  arm_mat_init_f32(&kf->p_minus, xhat_size, xhat_size, kf->p_minus_data);
-  arm_mat_init_f32(&kf->f, xhat_size, xhat_size, kf->f_data);
-  arm_mat_init_f32(&kf->f_t, xhat_size, xhat_size, kf->f_t_data);
-  arm_mat_init_f32(&kf->b, xhat_size, u_size > 0U ? u_size : 1U, kf->b_data);
-  arm_mat_init_f32(&kf->h, z_size, xhat_size, kf->h_data);
-  arm_mat_init_f32(&kf->h_t, xhat_size, z_size, kf->h_t_data);
-  arm_mat_init_f32(&kf->r, z_size, z_size, kf->r_data);
-  arm_mat_init_f32(&kf->q, xhat_size, xhat_size, kf->q_data);
-  arm_mat_init_f32(&kf->s, z_size, z_size, kf->s_data);
-  arm_mat_init_f32(&kf->i, xhat_size, xhat_size, kf->i_data);
-  arm_mat_init_f32(&kf->temp_xx_1, xhat_size, xhat_size, kf->temp_xx_1_data);
-  arm_mat_init_f32(&kf->temp_xx_2, xhat_size, xhat_size, kf->temp_xx_2_data);
-  arm_mat_init_f32(&kf->temp_xz, xhat_size, z_size, kf->temp_xz_data);
-  arm_mat_init_f32(&kf->temp_zx, z_size, xhat_size, kf->temp_zx_data);
-  arm_mat_init_f32(&kf->temp_zz, z_size, z_size, kf->temp_zz_data);
-  arm_mat_init_f32(&kf->temp_x1, xhat_size, 1U, kf->temp_x1_data);
-  arm_mat_init_f32(&kf->temp_z1, z_size, 1U, kf->temp_z1_data);
+  AlgMatrixInit(&kf->xhat, xhat_size, 1U, kf->xhat_data);
+  AlgMatrixInit(&kf->xhat_minus, xhat_size, 1U, kf->xhat_minus_data);
+  AlgMatrixInit(&kf->u, u_size > 0U ? u_size : 1U, 1U, kf->u_data);
+  AlgMatrixInit(&kf->z, z_size, 1U, kf->z_data);
+  AlgMatrixInit(&kf->k, xhat_size, z_size, kf->k_data);
+  AlgMatrixInit(&kf->p, xhat_size, xhat_size, kf->p_data);
+  AlgMatrixInit(&kf->p_minus, xhat_size, xhat_size, kf->p_minus_data);
+  AlgMatrixInit(&kf->f, xhat_size, xhat_size, kf->f_data);
+  AlgMatrixInit(&kf->f_t, xhat_size, xhat_size, kf->f_t_data);
+  AlgMatrixInit(&kf->b, xhat_size, u_size > 0U ? u_size : 1U, kf->b_data);
+  AlgMatrixInit(&kf->h, z_size, xhat_size, kf->h_data);
+  AlgMatrixInit(&kf->h_t, xhat_size, z_size, kf->h_t_data);
+  AlgMatrixInit(&kf->r, z_size, z_size, kf->r_data);
+  AlgMatrixInit(&kf->q, xhat_size, xhat_size, kf->q_data);
+  AlgMatrixInit(&kf->s, z_size, z_size, kf->s_data);
+  AlgMatrixInit(&kf->i, xhat_size, xhat_size, kf->i_data);
+  AlgMatrixInit(&kf->temp_xx_1, xhat_size, xhat_size, kf->temp_xx_1_data);
+  AlgMatrixInit(&kf->temp_xx_2, xhat_size, xhat_size, kf->temp_xx_2_data);
+  AlgMatrixInit(&kf->temp_xz, xhat_size, z_size, kf->temp_xz_data);
+  AlgMatrixInit(&kf->temp_zx, z_size, xhat_size, kf->temp_zx_data);
+  AlgMatrixInit(&kf->temp_zz, z_size, z_size, kf->temp_zz_data);
+  AlgMatrixInit(&kf->temp_x1, xhat_size, 1U, kf->temp_x1_data);
+  AlgMatrixInit(&kf->temp_z1, z_size, 1U, kf->temp_z1_data);
   KfSetIdentity(kf->f_data, xhat_size, xhat_size);
   KfSetIdentity(kf->i_data, xhat_size, xhat_size);
   memset(kf->h_data, 0, (uint32_t)z_size * xhat_size * sizeof(float));
@@ -181,49 +179,49 @@ int8_t KfInit(KfObject *kf, uint8_t xhat_size, uint8_t u_size, uint8_t z_size,
 /**
  * @brief 卡尔曼滤波器预测步骤
  * @param kf 卡尔曼滤波器对象指针
- * @return 执行状态，ARM_MATH_SUCCESS表示成功，其他值表示失败
+ * @return 执行状态，kAlgMatrixOk表示成功，其他值表示失败
  */
-arm_status KfPredict(KfObject *kf)
+AlgMatrixStatus KfPredict(KfObject *kf)
 {
-  arm_status status;
+  AlgMatrixStatus status;
   if ((kf == NULL) || (kf->is_inited == 0U))
   {
-    return ARM_MATH_ARGUMENT_ERROR;
+    return kAlgMatrixArgError;
   }
-  status = arm_mat_mult_f32(&kf->f, &kf->xhat, &kf->xhat_minus);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->f, &kf->xhat, &kf->xhat_minus);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
   if (kf->u_size > 0U)
   {
-    status = arm_mat_mult_f32(&kf->b, &kf->u, &kf->temp_x1);
-    if (status != ARM_MATH_SUCCESS)
+    status = AlgMatrixMult(&kf->b, &kf->u, &kf->temp_x1);
+    if (status != kAlgMatrixOk)
     {
       return status;
     }
-    status = arm_mat_add_f32(&kf->xhat_minus, &kf->temp_x1, &kf->xhat_minus);
-    if (status != ARM_MATH_SUCCESS)
+    status = AlgMatrixAdd(&kf->xhat_minus, &kf->temp_x1, &kf->xhat_minus);
+    if (status != kAlgMatrixOk)
     {
       return status;
     }
   }
-  status = arm_mat_trans_f32(&kf->f, &kf->f_t);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixTrans(&kf->f, &kf->f_t);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->f, &kf->p, &kf->temp_xx_1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->f, &kf->p, &kf->temp_xx_1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->temp_xx_1, &kf->f_t, &kf->p_minus);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->temp_xx_1, &kf->f_t, &kf->p_minus);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_add_f32(&kf->p_minus, &kf->q, &kf->p_minus);
+  status = AlgMatrixAdd(&kf->p_minus, &kf->q, &kf->p_minus);
   return status;
 }
 /**
@@ -231,114 +229,114 @@ arm_status KfPredict(KfObject *kf)
  * @param kf 卡尔曼滤波器对象指针
  * @param z_measurement 观测值指针
  * @return
- * 执行状态，ARM_MATH_SUCCESS表示成功，其他值表示失败
+ * 执行状态，kAlgMatrixOk表示成功，其他值表示失败
  */
-arm_status KfUpdate(KfObject *kf, const float *z_measurement)
+AlgMatrixStatus KfUpdate(KfObject *kf, const float *z_measurement)
 {
-  arm_status status;
+  AlgMatrixStatus status;
   if ((kf == NULL) || (kf->is_inited == 0U) || (z_measurement == NULL))
   {
-    return ARM_MATH_ARGUMENT_ERROR;
+    return kAlgMatrixArgError;
   }
   KfCopyVector(kf->z_data, z_measurement, kf->z_size);
-  status = arm_mat_trans_f32(&kf->h, &kf->h_t);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixTrans(&kf->h, &kf->h_t);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->h, &kf->p_minus, &kf->temp_zx);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->h, &kf->p_minus, &kf->temp_zx);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->temp_zx, &kf->h_t, &kf->s);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->temp_zx, &kf->h_t, &kf->s);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_add_f32(&kf->s, &kf->r, &kf->s);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixAdd(&kf->s, &kf->r, &kf->s);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_inverse_f32(&kf->s, &kf->temp_zz);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixInverse(&kf->s, &kf->temp_zz);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->p_minus, &kf->h_t, &kf->temp_xz);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->p_minus, &kf->h_t, &kf->temp_xz);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->temp_xz, &kf->temp_zz, &kf->k);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->temp_xz, &kf->temp_zz, &kf->k);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->h, &kf->xhat_minus, &kf->temp_z1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->h, &kf->xhat_minus, &kf->temp_z1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_sub_f32(&kf->z, &kf->temp_z1, &kf->temp_z1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixSub(&kf->z, &kf->temp_z1, &kf->temp_z1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->k, &kf->temp_z1, &kf->temp_x1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->k, &kf->temp_z1, &kf->temp_x1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_add_f32(&kf->xhat_minus, &kf->temp_x1, &kf->xhat);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixAdd(&kf->xhat_minus, &kf->temp_x1, &kf->xhat);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
   // Joseph 协方差更新: P = (I - K*H) * P^- * (I - K*H)^T + K * R * K^T
-  status = arm_mat_mult_f32(&kf->k, &kf->h, &kf->temp_xx_1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->k, &kf->h, &kf->temp_xx_1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_sub_f32(&kf->i, &kf->temp_xx_1, &kf->temp_xx_2);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixSub(&kf->i, &kf->temp_xx_1, &kf->temp_xx_2);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->temp_xx_2, &kf->p_minus, &kf->temp_xx_1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->temp_xx_2, &kf->p_minus, &kf->temp_xx_1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_trans_f32(&kf->temp_xx_2, &kf->f_t);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixTrans(&kf->temp_xx_2, &kf->f_t);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->temp_xx_1, &kf->f_t, &kf->p);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->temp_xx_1, &kf->f_t, &kf->p);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->k, &kf->r, &kf->temp_xz);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->k, &kf->r, &kf->temp_xz);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_trans_f32(&kf->k, &kf->temp_zx);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixTrans(&kf->k, &kf->temp_zx);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_mult_f32(&kf->temp_xz, &kf->temp_zx, &kf->temp_xx_1);
-  if (status != ARM_MATH_SUCCESS)
+  status = AlgMatrixMult(&kf->temp_xz, &kf->temp_zx, &kf->temp_xx_1);
+  if (status != kAlgMatrixOk)
   {
     return status;
   }
-  status = arm_mat_add_f32(&kf->p, &kf->temp_xx_1, &kf->temp_xx_2);
-  if (status == ARM_MATH_SUCCESS)
+  status = AlgMatrixAdd(&kf->p, &kf->temp_xx_1, &kf->temp_xx_2);
+  if (status == kAlgMatrixOk)
   {
     uint16_t n = kf->xhat_size;
     memcpy(kf->p_data, kf->temp_xx_2_data, (size_t)n * (size_t)n * sizeof(float));
@@ -364,29 +362,29 @@ arm_status KfUpdate(KfObject *kf, const float *z_measurement)
  * @param u 控制输入指针，如果为NULL则不更新控制输入
  * @param z_measurement 观测值指针
  * @return
- * 执行状态，ARM_MATH_SUCCESS表示成功，其他值表示失败
+ * 执行状态，kAlgMatrixOk表示成功，其他值表示失败
  */
-arm_status KfStep(KfObject *kf, const float *u, const float *z_measurement)
+AlgMatrixStatus KfStep(KfObject *kf, const float *u, const float *z_measurement)
 {
-  arm_status status;
+  AlgMatrixStatus status;
   if ((kf == NULL) || (kf->is_inited == 0U))
   {
-    return ARM_MATH_ARGUMENT_ERROR;
+    return kAlgMatrixArgError;
   }
   if ((u != NULL) && (kf->u_size > 0U))
   {
     if (!KfVectorFinite(u, kf->u_size))
     {
-      return ARM_MATH_ARGUMENT_ERROR;
+      return kAlgMatrixArgError;
     }
     KfCopyVector(kf->u_data, u, kf->u_size);
   }
   if ((z_measurement != NULL) && !KfVectorFinite(z_measurement, kf->z_size))
   {
-    return ARM_MATH_ARGUMENT_ERROR;
+    return kAlgMatrixArgError;
   }
   status = KfPredict(kf);
-  if (status != ARM_MATH_SUCCESS)
+  if (status != kAlgMatrixOk)
   {
     return status;
   }

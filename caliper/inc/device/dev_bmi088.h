@@ -70,9 +70,19 @@ typedef struct
   float temperature_when_cali; // 标定时温度（℃）
 } Bmi088Calibration;
 
+// BMI088 SPI 片选引脚配置（解耦具体开发板引脚宏）
+typedef struct
+{
+  GPIO_TypeDef *accel_cs_port; // 加速度计片选 GPIO 端口
+  uint16_t accel_cs_pin;       // 加速度计片选 GPIO 引脚
+  GPIO_TypeDef *gyro_cs_port;  // 陀螺仪片选 GPIO 端口
+  uint16_t gyro_cs_pin;        // 陀螺仪片选 GPIO 引脚
+} Bmi088SpiPins;
+
 // BMI088 IMU封装配置
 typedef struct
 {
+  Bmi088SpiPins cs_pins;                 // SPI 片选引脚配置
   float dt;                              // EKF采样周期（s）
   float gravity;                         // 重力加速度（m/s^2）
   const float *q_diag;                   // EKF过程噪声对角线，传NULL使用默认值
@@ -99,6 +109,7 @@ typedef struct
 typedef struct
 {
   SPI_HandleTypeDef *hspi;         // SPI句柄
+  Bmi088SpiPins cs_pins;           // SPI 片选引脚配置
   Bmi088Status status;             // 当前状态
   Bmi088AccelRange accel_range;    // 加速度计量程
   Bmi088GyroRange gyro_range;      // 陀螺仪量程
@@ -127,7 +138,7 @@ typedef struct
   float motion_accel_lpf;          // 运动加速度低通时间常数（s）
   LeverArmCompensator lever_arm;   // 刚体杆臂效应补偿器
   uint32_t update_count;           // IMU更新计数
-  arm_status imu_ekf_status;       // 最近一次EKF更新状态
+  AlgMatrixStatus imu_ekf_status;  // 最近一次EKF更新状态
   bool is_imu_enabled;             // IMU EKF使能标志
   bool is_data_ready;              // 已完成至少一次IMU更新
   PidObject heater_pid;            // 恒温控制PID
@@ -143,7 +154,8 @@ extern Bmi088Object g_bmi088;
 
 // API函数声明
 void Bmi088ImuConfigInit(Bmi088ImuConfig *config, float dt);
-Bmi088Status Bmi088Init(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi);
+Bmi088Status Bmi088Init(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
+                        const Bmi088SpiPins *cs_pins);
 Bmi088Status Bmi088Update(Bmi088Object *bmi088);
 Bmi088Status Bmi088ImuInit(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
                            const Bmi088ImuConfig *config);
