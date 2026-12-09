@@ -11,7 +11,6 @@
 #include <stdint.h>
 
 #include "alg_kinetics.h"
-#include "bsp_debug_log.h"
 #include "stm32h7xx_hal.h"
 
 // 板卡角色枚举
@@ -105,7 +104,6 @@ extern const AppCommunicationConfig g_app_communication_config;
 extern const AppChassisConfig g_app_chassis_config;
 extern const AppGimbalConfig g_app_gimbal_config;
 extern const AppShootConfig g_app_shoot_config;
-extern const DebugLogConfig g_app_debug_log_config;
 
 void AppConfigInit(void);
 

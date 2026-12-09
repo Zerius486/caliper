@@ -268,9 +268,9 @@ irq = true
 [build]
 preset = "Debug"
 extra_cflags = ["-fstack-usage"]
-use_printf_float = true
-heap_size = 0x5000
-stack_size = 0x5000
+use_printf_float = false
+heap_size = 0x400
+stack_size = 0x1000
 
 [flash]
 backend = "auto"

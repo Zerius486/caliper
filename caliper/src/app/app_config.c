@@ -11,7 +11,6 @@
 
 #include "app_protocol.h"
 #include "app_referee.h"
-#include "app_tune_log.h"
 #include "board_config.h"
 
 const AppRobotConfig g_app_robot_config = {
@@ -58,21 +57,11 @@ const AppShootConfig g_app_shoot_config = {
     .max_frequency = 0.0f,
 };
 
-const DebugLogConfig g_app_debug_log_config = {
-    .huart = &huart7,
-    .enabled = false,
-    .binary_enabled = true,
-    .text_enabled = true,
-    .sample_period = 1U,
-    .baudrate = 921600U,
-};
-
 /**
  * @brief 初始化设备及通信，在外设初始化后调用一次
  */
 void AppConfigInit(void)
 {
-  AppTuneLogInit(&g_app_debug_log_config);
   VisionProtocolInit();
   if (g_app_communication_config.referee_rx_huart != NULL ||
       g_app_communication_config.referee_tx_huart != NULL)
