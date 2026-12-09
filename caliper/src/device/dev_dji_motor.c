@@ -28,10 +28,17 @@ static void DjiMotorGuardDisableHook(void *device_ptr)
   motor->state.given_current = 0.0f;
   motor->state.ff_omega = 0.0f;
   motor->state.ff_current = 0.0f;
-  PidReset(&motor->state.speed_loop);
-  if (motor->type == kDjiMotorGm6020)
+  if (motor->ctrl_type == kDjiMotorCtrlLadrc)
   {
-    PidReset(&motor->state.position_loop);
+    LadrcReset(&motor->state.ladrc_loop);
+  }
+  else
+  {
+    PidReset(&motor->state.speed_loop);
+    if (motor->type == kDjiMotorGm6020)
+    {
+      PidReset(&motor->state.position_loop);
+    }
   }
 }
 
@@ -42,17 +49,24 @@ static void DjiMotorGuardResyncHook(void *device_ptr)
   {
     return;
   }
-  // 离线恢复后防暴冲重同步：复位积分器并保持失能待命，GM6020重置连续角度基准
+  // 离线恢复后防暴冲重同步：复位控制状态并保持失能待命，重置连续角度基准
   motor->state.is_enabled = false;
   motor->state.given_current = 0.0f;
   motor->state.ff_omega = 0.0f;
   motor->state.ff_current = 0.0f;
-  PidReset(&motor->state.speed_loop);
-  if (motor->type == kDjiMotorGm6020)
+  motor->state.is_angle_initialized = false;
+  motor->state.total_round = 0;
+  if (motor->ctrl_type == kDjiMotorCtrlLadrc)
   {
-    motor->state.is_angle_initialized = false;
-    motor->state.total_round = 0;
-    PidReset(&motor->state.position_loop);
+    LadrcReset(&motor->state.ladrc_loop);
+  }
+  else
+  {
+    PidReset(&motor->state.speed_loop);
+    if (motor->type == kDjiMotorGm6020)
+    {
+      PidReset(&motor->state.position_loop);
+    }
   }
 }
 
@@ -82,12 +96,31 @@ static float DjiMotorPositionReference(const DjiMotor *motor,
                                        float position_feedback,
                                        float omega_feedback)
 {
-  float candidate_angle =
-      position_feedback +
-      omega_feedback * motor->state.position_loop.sampling_time;
+  float dt = (motor->ctrl_type == kDjiMotorCtrlLadrc)
+                 ? motor->state.ladrc_loop.sampling_time
+                 : motor->state.position_loop.sampling_time;
+  float candidate_angle = position_feedback + omega_feedback * dt;
   float turn_count = roundf((candidate_angle - motor->state.given_angle) /
                             (2.0f * (float)M_PI));
   return motor->state.given_angle + turn_count * 2.0f * (float)M_PI;
+}
+
+/**
+ * @brief 获取指定DJI电机型号的默认 LADRC 控制增益估计 b0
+ */
+float DjiMotorDefaultB0(DjiMotorType type)
+{
+  switch (type)
+  {
+  case kDjiMotorM2006:
+    return kDjiM2006DefaultB0;
+  case kDjiMotorM3508:
+    return kDjiM3508DefaultB0;
+  case kDjiMotorGm6020:
+    return kDjiGm6020DefaultB0;
+  default:
+    return 0.0f;
+  }
 }
 
 /**
@@ -169,6 +202,7 @@ void DjiMotorInit(DjiMotor *motor, DjiMotorType type, DjiMotorMode mode,
 
   motor->state.is_enabled = false;
   motor->type = type;
+  motor->ctrl_type = kDjiMotorCtrlPid;
   motor->direction = 1;
   if (type == kDjiMotorGm6020 && mode == kDjiMotorModePosition &&
       position_pid_config != NULL)
@@ -191,6 +225,58 @@ void DjiMotorInit(DjiMotor *motor, DjiMotorType type, DjiMotorMode mode,
   };
   PeripheralGuardInit(&motor->guard, "dji_motor", kPeripheralTypeMotorDji,
                       kPeripheralDefaultTimeoutMotorMs, motor, &ops);
+}
+
+/**
+ * @brief 使用 ZOH 离散 LADRC 初始化 DJI 电机（GM6020/M2006/M3508）
+ * @note 速度模式自动采用 1 阶 LADRC，位置模式自动采用 2 阶 LADRC
+ */
+bool DjiMotorInitLadrc(DjiMotor *motor, DjiMotorType type, DjiMotorMode mode,
+                       const DjiMotorLadrcConfig *config)
+{
+  if (motor == NULL || config == NULL || config->period_ms == 0U ||
+      (type != kDjiMotorM2006 && type != kDjiMotorM3508 &&
+       type != kDjiMotorGm6020) ||
+      (mode != kDjiMotorModeSpeed && mode != kDjiMotorModePosition))
+  {
+    return false;
+  }
+
+  float output_max = DjiMotorCurrentLimitA(type);
+  float b0 = (isfinite(config->b0) && config->b0 > 0.0f)
+                 ? config->b0
+                 : DjiMotorDefaultB0(type);
+  float dt = (float)config->period_ms * 0.001f;
+  LadrcOrder order =
+      (mode == kDjiMotorModePosition) ? kLadrcOrder2nd : kLadrcOrder1st;
+
+  LadrcConfig ladrc_cfg;
+  LadrcConfigInit(&ladrc_cfg, order, config->omega_0, config->omega_c, b0, dt,
+                  output_max);
+
+  memset(motor, 0, sizeof(*motor));
+  if (!LadrcInit(&motor->state.ladrc_loop, &ladrc_cfg))
+  {
+    return false;
+  }
+
+  motor->state.is_enabled = false;
+  motor->type = type;
+  motor->mode = mode;
+  motor->ctrl_type = kDjiMotorCtrlLadrc;
+  motor->direction = 1;
+
+  PeripheralOps ops = {
+      .on_enable = DjiMotorGuardEnableHook,
+      .on_disable = DjiMotorGuardDisableHook,
+      .on_offline = DjiMotorGuardDisableHook,
+      .on_resync = DjiMotorGuardResyncHook,
+      .on_clear_fault = NULL,
+      .on_reconnect_probe = NULL,
+  };
+  PeripheralGuardInit(&motor->guard, "dji_motor", kPeripheralTypeMotorDji,
+                      kPeripheralDefaultTimeoutMotorMs, motor, &ops);
+  return true;
 }
 
 /**
@@ -252,7 +338,7 @@ void DjiMotorSetFeedforward(DjiMotor *motor, float ff_omega, float ff_current)
   {
     return;
   }
-  if (motor->type != kDjiMotorGm6020)
+  if (motor->ctrl_type != kDjiMotorCtrlLadrc && motor->type != kDjiMotorGm6020)
   {
     motor->state.ff_omega = 0.0f;
     motor->state.ff_current = 0.0f;
@@ -260,6 +346,74 @@ void DjiMotorSetFeedforward(DjiMotor *motor, float ff_omega, float ff_current)
   }
   motor->state.ff_omega = isfinite(ff_omega) ? ff_omega : 0.0f;
   motor->state.ff_current = isfinite(ff_current) ? ff_current : 0.0f;
+}
+
+/**
+ * @brief 运行期更新 DJI 电机 LADRC 带宽参数 (omega_0, omega_c)
+ */
+bool DjiMotorSetLadrcBandwidth(DjiMotor *motor, float omega_0, float omega_c)
+{
+  if (motor == NULL || motor->ctrl_type != kDjiMotorCtrlLadrc)
+  {
+    return false;
+  }
+  return LadrcSetBandwidth(&motor->state.ladrc_loop, omega_0, omega_c);
+}
+
+/**
+ * @brief 运行期更新 DJI 电机 LADRC 控制增益估计 b0
+ */
+bool DjiMotorSetLadrcB0(DjiMotor *motor, float b0)
+{
+  if (motor == NULL || motor->ctrl_type != kDjiMotorCtrlLadrc)
+  {
+    return false;
+  }
+  return LadrcSetB0(&motor->state.ladrc_loop, b0);
+}
+
+/**
+ * @brief 按任务周期（ms）更新 DJI 电机 LADRC 步长 h 并重算 ZOH 增益
+ */
+bool DjiMotorSetLadrcPeriodMs(DjiMotor *motor, uint32_t period_ms)
+{
+  if (motor == NULL || motor->ctrl_type != kDjiMotorCtrlLadrc)
+  {
+    return false;
+  }
+  return LadrcSetPeriodMs(&motor->state.ladrc_loop, period_ms);
+}
+
+/**
+ * @brief 通用任务周期回调适配器（供 AppTaskBindPeriod 绑定）
+ */
+void DjiMotorLadrcPeriodCallback(void *context, uint32_t period_ms)
+{
+  (void)DjiMotorSetLadrcPeriodMs((DjiMotor *)context, period_ms);
+}
+
+/**
+ * @brief 外部限幅/功率分配后回灌实际执行电流，防止积分或 LESO 饱和
+ */
+void DjiMotorTrackOutput(DjiMotor *motor, float executed_current_a)
+{
+  if (motor == NULL || !isfinite(executed_current_a))
+  {
+    return;
+  }
+  if (motor->ctrl_type == kDjiMotorCtrlLadrc)
+  {
+    float ff_current =
+        isfinite(motor->state.ff_current) ? motor->state.ff_current : 0.0f;
+    LadrcTrackOutput(&motor->state.ladrc_loop,
+                     executed_current_a - ff_current);
+  }
+  else if (motor->state.speed_loop.is_antiwindup_enabled)
+  {
+    PidTrackOutput(&motor->state.speed_loop,
+                   executed_current_a - motor->state.given_current,
+                   motor->state.speed_loop.inv_dt);
+  }
 }
 
 /**
@@ -287,7 +441,8 @@ void DjiMotorUpdate(DjiMotor *motor, uint8_t *rx_data)
   // 先刷新外设心跳喂狗，若刚从离线态恢复则先触发 on_resync 重置连续角展开基准
   PeripheralGuardFeed(&motor->guard, HAL_GetTick());
 
-  if (motor->type == kDjiMotorGm6020)
+  if (motor->type == kDjiMotorM2006 || motor->type == kDjiMotorM3508 ||
+      motor->type == kDjiMotorGm6020)
   {
     if (!motor->state.is_angle_initialized)
     {
@@ -332,9 +487,7 @@ void DjiMotorCurrentCalculate(DjiMotor *motor)
   {
     return;
   }
-  float position_feedback =
-      (motor->type == kDjiMotorGm6020) ? motor->state.continuous_angle : 0.0f;
-  DjiMotorCurrentCalculateWithFeedback(motor, position_feedback,
+  DjiMotorCurrentCalculateWithFeedback(motor, motor->state.continuous_angle,
                                        motor->state.omega);
 }
 
@@ -358,6 +511,50 @@ void DjiMotorCurrentCalculateWithFeedback(DjiMotor *motor,
     return;
   }
 
+  float ff_omega =
+      isfinite(motor->state.ff_omega) ? motor->state.ff_omega : 0.0f;
+  float ff_current =
+      isfinite(motor->state.ff_current) ? motor->state.ff_current : 0.0f;
+
+  if (motor->ctrl_type == kDjiMotorCtrlLadrc)
+  {
+    if (motor->mode == kDjiMotorModeSpeed)
+    {
+      motor->state.given_current = LadrcCalculateWithFeedforward(
+          &motor->state.ladrc_loop, motor->state.given_omega, 0.0f,
+          ff_current, omega_feedback);
+    }
+    else if (motor->mode == kDjiMotorModePosition)
+    {
+      float position_reference =
+          (motor->type == kDjiMotorGm6020)
+              ? DjiMotorPositionReference(motor, position_feedback,
+                                          omega_feedback)
+              : motor->state.given_angle;
+      motor->state.given_current = LadrcCalculateWithFeedforward(
+          &motor->state.ladrc_loop, position_reference, ff_omega, ff_current,
+          position_feedback);
+    }
+    else
+    {
+      motor->state.given_current = 0.0f;
+    }
+
+    float current_limit = DjiMotorCurrentLimitA(motor->type);
+    if (current_limit > 0.0f)
+    {
+      float unclamped = motor->state.given_current;
+      motor->state.given_current = MathClamp(motor->state.given_current,
+                                             -current_limit, current_limit);
+      if (motor->state.given_current != unclamped)
+      {
+        LadrcTrackOutput(&motor->state.ladrc_loop,
+                         motor->state.given_current - ff_current);
+      }
+    }
+    return;
+  }
+
   switch (motor->mode)
   {
   case kDjiMotorModeSpeed:
@@ -375,10 +572,6 @@ void DjiMotorCurrentCalculateWithFeedback(DjiMotor *motor,
     }
     float position_reference = DjiMotorPositionReference(
         motor, position_feedback, omega_feedback);
-    float ff_omega =
-        isfinite(motor->state.ff_omega) ? motor->state.ff_omega : 0.0f;
-    float ff_current =
-        isfinite(motor->state.ff_current) ? motor->state.ff_current : 0.0f;
 
     motor->state.given_omega =
         PidCalculate(&motor->state.position_loop, position_reference,

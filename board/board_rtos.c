@@ -31,7 +31,7 @@ const osThreadAttr_t Shoot_attributes = {
   .priority = (osPriority_t)osPriorityNormal,
 };
 
-void StartManger(void *argument);
+void StartManager(void *argument);
 void StartGimbal(void *argument);
 void StartChassis(void *argument);
 void StartShoot(void *argument);
@@ -40,13 +40,13 @@ void BoardRtosInit(void)
 {
   AppConfigInit();
 
-  ManagerHandle = osThreadNew(StartManger, NULL, &Manager_attributes);
+  ManagerHandle = osThreadNew(StartManager, NULL, &Manager_attributes);
   GimbalHandle = osThreadNew(StartGimbal, NULL, &Gimbal_attributes);
   ChassisHandle = osThreadNew(StartChassis, NULL, &Chassis_attributes);
   ShootHandle = osThreadNew(StartShoot, NULL, &Shoot_attributes);
 }
 
-__attribute__((weak)) void StartManger(void *argument)
+__attribute__((weak)) void StartManager(void *argument)
 {
   (void)argument;
   for (;;)
