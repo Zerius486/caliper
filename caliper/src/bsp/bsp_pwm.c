@@ -1,25 +1,61 @@
 #include "bsp_pwm.h"
 
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 #include "stm32h7xx_hal_tim.h"
-#include "board_config.h"
 
 // PWM对象实例
 PwmObject g_pwm_object[kPwmChannelNbr] = {0};
 
 /**
- * @brief 获取PWM对象实例索引
+ * @brief 获取已绑定PWM通道的对象实例索引
  * @param htim TIM句柄
  * @param channel 通道
- * @return PWM对象实例索引，0xFF表示无效索引
+ * @return PWM对象实例索引，0xFF表示未找到或无效
  */
 uint8_t PwmIndex(TIM_HandleTypeDef *htim, uint32_t channel)
 {
-  if (htim == &htim3 && channel == TIM_CHANNEL_4)
+  if (htim == NULL)
   {
-    return 0;
+    return 0xFFU;
   }
-  return 0xFF;
+  for (uint8_t i = 0U; i < (uint8_t)kPwmChannelNbr; ++i)
+  {
+    if (g_pwm_object[i].htim == htim && g_pwm_object[i].channel == channel)
+    {
+      return i;
+    }
+  }
+  return 0xFFU;
+}
+
+static uint8_t PwmFindOrAllocIndex(TIM_HandleTypeDef *htim, uint32_t channel)
+{
+  if (htim == NULL)
+  {
+    return 0xFFU;
+  }
+  uint32_t primask = BspEnterCritical();
+  uint8_t empty_index = 0xFFU;
+  for (uint8_t i = 0U; i < (uint8_t)kPwmChannelNbr; ++i)
+  {
+    if (g_pwm_object[i].htim == htim && g_pwm_object[i].channel == channel)
+    {
+      BspExitCritical(primask);
+      return i;
+    }
+    if (empty_index == 0xFFU && g_pwm_object[i].htim == NULL)
+    {
+      empty_index = i;
+    }
+  }
+  if (empty_index != 0xFFU)
+  {
+    g_pwm_object[empty_index].htim = htim;
+    g_pwm_object[empty_index].channel = channel;
+  }
+  BspExitCritical(primask);
+  return empty_index;
 }
 
 /**
@@ -29,7 +65,7 @@ uint8_t PwmIndex(TIM_HandleTypeDef *htim, uint32_t channel)
  */
 void PwmInit(TIM_HandleTypeDef *htim, uint32_t channel)
 {
-  uint32_t index = PwmIndex(htim, channel);
+  uint32_t index = PwmFindOrAllocIndex(htim, channel);
   if (index == 0xFFU)
   {
     return;

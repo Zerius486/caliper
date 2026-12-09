@@ -3,45 +3,60 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
-#include "board_config.h"
 
 // UART对象实例，放置于.dma_buffer段并按32字节对齐，保证Cortex-M7 Cache一致性
 UartObject g_uart_object[kUartNbr]
     __attribute__((section(".dma_buffer"), aligned(32))) = {0};
 
 /**
- * @brief 获取UART对象实例索引
+ * @brief 获取已绑定UART句柄的对象实例索引
  * @param huart UART句柄
- * @return UART对象实例索引，0xFF表示无效索引
+ * @return UART对象实例索引，0xFF表示未找到或无效
  */
 uint8_t UartIndex(UART_HandleTypeDef *huart)
 {
-  if (huart == &huart1)
+  if (huart == NULL)
   {
-    return 0;
+    return 0xFFU;
   }
-  if (huart == &huart2)
+  for (uint8_t i = 0U; i < (uint8_t)kUartNbr; ++i)
   {
-    return 1;
+    if (g_uart_object[i].huart == huart)
+    {
+      return i;
+    }
   }
-  if (huart == &huart3)
+  return 0xFFU;
+}
+
+static uint8_t UartFindOrAllocIndex(UART_HandleTypeDef *huart)
+{
+  if (huart == NULL)
   {
-    return 2;
+    return 0xFFU;
   }
-  if (huart == &huart5)
+  uint32_t primask = BspEnterCritical();
+  uint8_t empty_index = 0xFFU;
+  for (uint8_t i = 0U; i < (uint8_t)kUartNbr; ++i)
   {
-    return 3;
+    if (g_uart_object[i].huart == huart)
+    {
+      BspExitCritical(primask);
+      return i;
+    }
+    if (empty_index == 0xFFU && g_uart_object[i].huart == NULL)
+    {
+      empty_index = i;
+    }
   }
-  if (huart == &huart7)
+  if (empty_index != 0xFFU)
   {
-    return 4;
+    g_uart_object[empty_index].huart = huart;
   }
-  if (huart == &huart10)
-  {
-    return 5;
-  }
-  return 0xFF;
+  BspExitCritical(primask);
+  return empty_index;
 }
 
 /**
@@ -51,7 +66,8 @@ uint8_t UartIndex(UART_HandleTypeDef *huart)
  */
 bool UartIsRs485(UART_HandleTypeDef *huart)
 {
-  return huart == &huart2 || huart == &huart3;
+  return huart != NULL &&
+         (huart->Instance == USART2 || huart->Instance == USART3);
 }
 
 /**
@@ -62,7 +78,7 @@ bool UartIsRs485(UART_HandleTypeDef *huart)
  */
 bool UartSetBaudrate(UART_HandleTypeDef *huart, uint32_t baudrate)
 {
-  if (huart == NULL || baudrate == 0U || UartIndex(huart) == 0xFFU)
+  if (huart == NULL || baudrate == 0U)
   {
     return false;
   }
@@ -105,7 +121,7 @@ static void UartStartRxDma(uint32_t index)
  */
 void UartInit(UART_HandleTypeDef *huart, UartRxCallback callback)
 {
-  uint32_t index = UartIndex(huart);
+  uint32_t index = UartFindOrAllocIndex(huart);
   if (index == 0xFFU)
   {
     return;
@@ -139,31 +155,24 @@ void UartTransmit(UART_HandleTypeDef *huart, uint8_t *tx_data,
 bool UartTransmitTry(UART_HandleTypeDef *huart, uint8_t *tx_data,
                      uint16_t tx_length)
 {
-  uint32_t index = UartIndex(huart);
+  uint32_t index = UartFindOrAllocIndex(huart);
   if (index == 0xFFU || tx_data == NULL || tx_length == 0U ||
       tx_length > kUartBufferSize)
   {
     return false;
   }
 
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   if (!UartTransmitReady(huart))
   {
-    if (primask == 0U)
-    {
-      __enable_irq();
-    }
+    BspExitCritical(primask);
     return false;
   }
 
   memcpy(g_uart_object[index].tx_buffer, tx_data, tx_length);
   HAL_StatusTypeDef status =
       HAL_UART_Transmit_DMA(huart, g_uart_object[index].tx_buffer, tx_length);
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
   return status == HAL_OK;
 }
 
@@ -174,9 +183,12 @@ bool UartTransmitTry(UART_HandleTypeDef *huart, uint8_t *tx_data,
  */
 bool UartTransmitReady(UART_HandleTypeDef *huart)
 {
-  return huart != NULL && UartIndex(huart) != 0xFFU &&
-         huart->gState == HAL_UART_STATE_READY && huart->hdmatx != NULL &&
-         huart->hdmatx->State == HAL_DMA_STATE_READY;
+  if (huart == NULL || huart->gState != HAL_UART_STATE_READY ||
+      huart->hdmatx == NULL || huart->hdmatx->State != HAL_DMA_STATE_READY)
+  {
+    return false;
+  }
+  return UartFindOrAllocIndex(huart) != 0xFFU;
 }
 
 /**

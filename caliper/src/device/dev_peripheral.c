@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
 typedef struct {
@@ -19,18 +20,6 @@ typedef struct {
 } PeripheralRegistry;
 
 static PeripheralRegistry g_peripheral_registry = {0};
-
-static inline uint32_t PeripheralEnterCritical(void) {
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
-  return primask;
-}
-
-static inline void PeripheralExitCritical(uint32_t primask) {
-  if (primask == 0U) {
-    __enable_irq();
-  }
-}
 
 /* ========================================================================= */
 /* 单个外设守护对象 (PeripheralGuard) 实现                                    */
@@ -105,7 +94,7 @@ void PeripheralGuardFeed(PeripheralGuard *guard, uint32_t now_tick) {
   }
 
   bool trigger_resync = false;
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
 
   guard->last_rx_tick = now_tick;
   guard->has_rx_frame = true;
@@ -127,7 +116,7 @@ void PeripheralGuardFeed(PeripheralGuard *guard, uint32_t now_tick) {
     guard->has_state_enter_tick = true;
   }
 
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 
   if (trigger_resync && guard->ops.on_resync != NULL) {
     guard->ops.on_resync(guard->device_ptr);
@@ -147,7 +136,7 @@ void PeripheralGuardUpdate(PeripheralGuard *guard, uint32_t now_tick) {
 
   bool trigger_offline = false;
   bool trigger_probe = false;
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
 
   if (!guard->has_state_enter_tick) {
     guard->state_enter_tick = now_tick;
@@ -191,7 +180,7 @@ void PeripheralGuardUpdate(PeripheralGuard *guard, uint32_t now_tick) {
     guard->last_fps_tick = now_tick;
   }
 
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 
   if (trigger_offline) {
     // 触发安全保护动作：输出强制归零、清空积分
@@ -212,14 +201,14 @@ void PeripheralGuardNotifyProbingPassed(PeripheralGuard *guard) {
     return;
   }
   uint32_t now_tick = HAL_GetTick();
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   if (guard->state == kPeripheralStateProbing) {
     guard->last_state = guard->state;
     guard->state = kPeripheralStateCalibrating;
     guard->state_enter_tick = now_tick;
     guard->has_state_enter_tick = true;
   }
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 }
 
 void PeripheralGuardNotifyCalibrated(PeripheralGuard *guard) {
@@ -227,7 +216,7 @@ void PeripheralGuardNotifyCalibrated(PeripheralGuard *guard) {
     return;
   }
   uint32_t now_tick = HAL_GetTick();
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   if (guard->state == kPeripheralStateCalibrating ||
       guard->state == kPeripheralStateProbing) {
     guard->last_state = guard->state;
@@ -235,7 +224,7 @@ void PeripheralGuardNotifyCalibrated(PeripheralGuard *guard) {
     guard->state_enter_tick = now_tick;
     guard->has_state_enter_tick = true;
   }
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 }
 
 bool PeripheralGuardEnable(PeripheralGuard *guard) {
@@ -243,11 +232,11 @@ bool PeripheralGuardEnable(PeripheralGuard *guard) {
     return false;
   }
 
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   bool can_enable =
       (guard->state == kPeripheralStateDisabled && guard->error_code == 0U &&
        !g_peripheral_registry.emergency_stop_latched);
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 
   // 仅在安全待命态、无故障且未触发全局急停锁存时允许切入使能态
   if (!can_enable) {
@@ -262,7 +251,7 @@ bool PeripheralGuardEnable(PeripheralGuard *guard) {
   }
 
   uint32_t now_tick = HAL_GetTick();
-  primask = PeripheralEnterCritical();
+  primask = BspEnterCritical();
   bool still_valid =
       (guard->state == kPeripheralStateDisabled && guard->error_code == 0U &&
        !g_peripheral_registry.emergency_stop_latched);
@@ -272,7 +261,7 @@ bool PeripheralGuardEnable(PeripheralGuard *guard) {
     guard->state_enter_tick = now_tick;
     guard->has_state_enter_tick = true;
   }
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 
   if (!still_valid && guard->ops.on_disable != NULL) {
     guard->ops.on_disable(guard->device_ptr);
@@ -286,14 +275,14 @@ bool PeripheralGuardDisable(PeripheralGuard *guard) {
   }
 
   uint32_t now_tick = HAL_GetTick();
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   if (guard->state == kPeripheralStateEnabled) {
     guard->last_state = guard->state;
     guard->state = kPeripheralStateDisabled;
     guard->state_enter_tick = now_tick;
     guard->has_state_enter_tick = true;
   }
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 
   if (guard->ops.on_disable != NULL) {
     guard->ops.on_disable(guard->device_ptr);
@@ -307,7 +296,7 @@ void PeripheralGuardTriggerFault(PeripheralGuard *guard, uint32_t error_code) {
   }
 
   uint32_t now_tick = HAL_GetTick();
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   guard->error_code = (error_code != 0U) ? error_code : 1U;
   if (guard->state != kPeripheralStateFault) {
     guard->last_state = guard->state;
@@ -315,7 +304,7 @@ void PeripheralGuardTriggerFault(PeripheralGuard *guard, uint32_t error_code) {
     guard->state_enter_tick = now_tick;
     guard->has_state_enter_tick = true;
   }
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 
   // 故障发生，强制执行安全切断动作
   if (guard->ops.on_disable != NULL) {
@@ -330,9 +319,9 @@ bool PeripheralGuardClearFault(PeripheralGuard *guard) {
     return false;
   }
 
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   bool is_fault = (guard->state == kPeripheralStateFault);
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 
   if (!is_fault) {
     return true;
@@ -347,7 +336,7 @@ bool PeripheralGuardClearFault(PeripheralGuard *guard) {
 
   // 故障清除成功，必须退回 Disabled 待命态（严禁直接使能）
   uint32_t now_tick = HAL_GetTick();
-  primask = PeripheralEnterCritical();
+  primask = BspEnterCritical();
   if (guard->state == kPeripheralStateFault) {
     guard->error_code = 0U;
     guard->last_state = guard->state;
@@ -355,7 +344,7 @@ bool PeripheralGuardClearFault(PeripheralGuard *guard) {
     guard->state_enter_tick = now_tick;
     guard->has_state_enter_tick = true;
   }
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
   return true;
 }
 
@@ -385,16 +374,16 @@ const char *PeripheralGetStateName(PeripheralState state) {
 /* ========================================================================= */
 
 void PeripheralManagerInit(void) {
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   g_peripheral_registry.initialized = true;
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 }
 
 void PeripheralManagerReset(void) {
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   memset(&g_peripheral_registry, 0, sizeof(PeripheralRegistry));
   g_peripheral_registry.initialized = true;
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 }
 
 bool PeripheralManagerRegister(PeripheralGuard *guard, bool is_critical) {
@@ -402,19 +391,19 @@ bool PeripheralManagerRegister(PeripheralGuard *guard, bool is_critical) {
     return false;
   }
 
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
 
   // 避免重复注册
   for (uint32_t i = 0; i < g_peripheral_registry.count; ++i) {
     if (g_peripheral_registry.guards[i] == guard) {
       g_peripheral_registry.is_critical[i] = is_critical;
-      PeripheralExitCritical(primask);
+      BspExitCritical(primask);
       return true;
     }
   }
 
   if (g_peripheral_registry.count >= kPeripheralMaxRegisteredCount) {
-    PeripheralExitCritical(primask);
+    BspExitCritical(primask);
     return false;
   }
 
@@ -422,7 +411,7 @@ bool PeripheralManagerRegister(PeripheralGuard *guard, bool is_critical) {
   g_peripheral_registry.guards[idx] = guard;
   g_peripheral_registry.is_critical[idx] = is_critical;
   g_peripheral_registry.count++;
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
   return true;
 }
 
@@ -460,9 +449,9 @@ bool PeripheralManagerHasCriticalFault(void) {
 }
 
 void PeripheralManagerEmergencyStopAll(void) {
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   g_peripheral_registry.emergency_stop_latched = true;
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 
   for (uint32_t i = 0; i < g_peripheral_registry.count; ++i) {
     PeripheralGuard *g = g_peripheral_registry.guards[i];
@@ -473,15 +462,15 @@ void PeripheralManagerEmergencyStopAll(void) {
 }
 
 void PeripheralManagerClearEmergencyStop(void) {
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   g_peripheral_registry.emergency_stop_latched = false;
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
 }
 
 bool PeripheralManagerIsEmergencyStopped(void) {
-  uint32_t primask = PeripheralEnterCritical();
+  uint32_t primask = BspEnterCritical();
   bool latched = g_peripheral_registry.emergency_stop_latched;
-  PeripheralExitCritical(primask);
+  BspExitCritical(primask);
   return latched;
 }
 

@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "board_config.h"
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
 // SPI对象实例
@@ -11,17 +11,52 @@ SpiObject g_spi_object[kSpiNbr]
     __attribute__((section(".dma_buffer"), aligned(32))) = {0};
 
 /**
- * @brief 获取SPI对象实例索引
+ * @brief 获取已绑定SPI句柄的对象实例索引
  * @param hspi SPI句柄
- * @return SPI对象实例索引，0xFF表示无效索引
+ * @return SPI对象实例索引，0xFF表示未找到或无效
  */
 static uint8_t SpiIndex(SPI_HandleTypeDef *hspi)
 {
-  if (hspi == &hspi2)
+  if (hspi == NULL)
   {
-    return 0;
+    return 0xFFU;
   }
-  return 0xFF;
+  for (uint8_t i = 0U; i < (uint8_t)kSpiNbr; ++i)
+  {
+    if (g_spi_object[i].hspi == hspi)
+    {
+      return i;
+    }
+  }
+  return 0xFFU;
+}
+
+static uint8_t SpiFindOrAllocIndex(SPI_HandleTypeDef *hspi)
+{
+  if (hspi == NULL)
+  {
+    return 0xFFU;
+  }
+  uint32_t primask = BspEnterCritical();
+  uint8_t empty_index = 0xFFU;
+  for (uint8_t i = 0U; i < (uint8_t)kSpiNbr; ++i)
+  {
+    if (g_spi_object[i].hspi == hspi)
+    {
+      BspExitCritical(primask);
+      return i;
+    }
+    if (empty_index == 0xFFU && g_spi_object[i].hspi == NULL)
+    {
+      empty_index = i;
+    }
+  }
+  if (empty_index != 0xFFU)
+  {
+    g_spi_object[empty_index].hspi = hspi;
+  }
+  BspExitCritical(primask);
+  return empty_index;
 }
 
 /**
@@ -31,7 +66,7 @@ static uint8_t SpiIndex(SPI_HandleTypeDef *hspi)
  */
 void SpiInit(SPI_HandleTypeDef *hspi, SpiRxCallback callback)
 {
-  uint32_t index = SpiIndex(hspi);
+  uint32_t index = SpiFindOrAllocIndex(hspi);
   if (index == 0xFFU)
   {
     return;
@@ -53,21 +88,17 @@ void SpiInit(SPI_HandleTypeDef *hspi, SpiRxCallback callback)
 void SpiTransmitReceive(SPI_HandleTypeDef *hspi, uint8_t *tx_data,
                         uint8_t *rx_data, uint16_t length)
 {
-  uint32_t index = SpiIndex(hspi);
+  uint32_t index = SpiFindOrAllocIndex(hspi);
   if (index == 0xFFU || tx_data == NULL || length == 0U ||
       length > kSpiBufferSize)
   {
     return;
   }
 
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   if (hspi->State != HAL_SPI_STATE_READY)
   {
-    if (primask == 0U)
-    {
-      __enable_irq();
-    }
+    BspExitCritical(primask);
     return;
   }
 
@@ -81,18 +112,14 @@ void SpiTransmitReceive(SPI_HandleTypeDef *hspi, uint8_t *tx_data,
     g_spi_object[index].rx_buffer_user = NULL;
     g_spi_object[index].transfer_length = 0;
   }
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
 }
 
 HAL_StatusTypeDef SpiTransmitReceiveBlocking(SPI_HandleTypeDef *hspi,
                                              uint8_t *tx_data, uint8_t *rx_data,
                                              uint16_t length, uint32_t timeout)
 {
-  uint32_t index = SpiIndex(hspi);
-  if (index == 0xFFU || tx_data == NULL || rx_data == NULL || length == 0U ||
+  if (hspi == NULL || tx_data == NULL || rx_data == NULL || length == 0U ||
       length > kSpiBufferSize)
   {
     return HAL_ERROR;

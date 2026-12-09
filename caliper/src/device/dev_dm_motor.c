@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "alg_conversion.h"
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
 static bool DmMotorGuardEnableHook(void *device_ptr)
@@ -224,18 +225,14 @@ void DmMotorResetUnwrap(DmMotor *motor)
   {
     return;
   }
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   motor->state.wraps = 0;
   motor->state.raw_angle = 0.0f;
   motor->state.previous_raw_angle = 0.0f;
   motor->state.continuous_angle = 0.0;
   motor->state.angle = 0.0f;
   motor->state.angle_initialized = false;
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
 }
 
 /**

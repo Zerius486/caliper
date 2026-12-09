@@ -3,32 +3,59 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "board_config.h"
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
 // FDCAN对象实例
 FdcanObject g_fdcan_object[kFdcanNbr] = {0};
 
 /**
- * @brief 获取FDCAN对象实例索引
+ * @brief 获取已绑定FDCAN句柄的对象实例索引
  * @param hfdcan FDCAN句柄
- * @return FDCAN对象实例索引，0xFF表示无效索引
+ * @return FDCAN对象实例索引，0xFF表示未找到或无效
  */
 static uint8_t FdcanIndex(FDCAN_HandleTypeDef *hfdcan)
 {
-  if (hfdcan == &hfdcan1)
+  if (hfdcan == NULL)
   {
-    return 0;
+    return 0xFFU;
   }
-  if (hfdcan == &hfdcan2)
+  for (uint8_t i = 0U; i < (uint8_t)kFdcanNbr; ++i)
   {
-    return 1;
+    if (g_fdcan_object[i].hfdcan == hfdcan)
+    {
+      return i;
+    }
   }
-  if (hfdcan == &hfdcan3)
+  return 0xFFU;
+}
+
+static uint8_t FdcanFindOrAllocIndex(FDCAN_HandleTypeDef *hfdcan)
+{
+  if (hfdcan == NULL)
   {
-    return 2;
+    return 0xFFU;
   }
-  return 0xFF;
+  uint32_t primask = BspEnterCritical();
+  uint8_t empty_index = 0xFFU;
+  for (uint8_t i = 0U; i < (uint8_t)kFdcanNbr; ++i)
+  {
+    if (g_fdcan_object[i].hfdcan == hfdcan)
+    {
+      BspExitCritical(primask);
+      return i;
+    }
+    if (empty_index == 0xFFU && g_fdcan_object[i].hfdcan == NULL)
+    {
+      empty_index = i;
+    }
+  }
+  if (empty_index != 0xFFU)
+  {
+    g_fdcan_object[empty_index].hfdcan = hfdcan;
+  }
+  BspExitCritical(primask);
+  return empty_index;
 }
 
 static uint32_t FdcanLengthToDlc(uint32_t length)
@@ -87,7 +114,7 @@ static void FdcanGlobalFilterConfig(FDCAN_HandleTypeDef *hfdcan)
  */
 void FdcanInit(FDCAN_HandleTypeDef *hfdcan, FdcanRxCallback callback)
 {
-  uint32_t index = FdcanIndex(hfdcan);
+  uint32_t index = FdcanFindOrAllocIndex(hfdcan);
   if (index == 0xFFU)
   {
     return;
@@ -151,14 +178,10 @@ bool FdcanTransmit(FDCAN_HandleTypeDef *hfdcan, uint8_t *tx_data,
   tx_header.DataLength = FdcanLengthToDlc(tx_length);
 
   // 短暂屏蔽全局中断，保护 FDCAN 硬件 Tx FIFO 索引分配及 Message RAM 写入的原子性
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(
       g_fdcan_object[index].hfdcan, &tx_header, tx_buffer);
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
 
   // 捕获发送结果，若硬件 FIFO 满或出错则记录丢帧统计
   if (status != HAL_OK)

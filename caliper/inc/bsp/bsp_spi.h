@@ -6,7 +6,7 @@
 // SPI缓冲区大小和外设数量
 enum
 {
-  kSpiBufferSize = 512,
+  kSpiBufferSize = 64,
   kSpiNbr = 1,
 };
 

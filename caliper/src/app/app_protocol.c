@@ -12,8 +12,8 @@
 #include <string.h>
 
 #include "alg_crc.h"
-#include "alg_euler.h"
 #include "app_config.h"
+#include "bsp_critical.h"
 #include "bsp_stream.h"
 #include "bsp_uart.h"
 #include "stm32h7xx_hal.h"
@@ -48,18 +48,14 @@ static bool g_vision_rx_stream_initialized = false;
 static void VisionGuardOfflineHook(void *device_ptr)
 {
   (void)device_ptr;
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   g_vision_to_gimbal.mode = 0U;
   g_vision_to_gimbal.yaw_velocity = 0.0f;
   g_vision_to_gimbal.yaw_acceleration = 0.0f;
   g_vision_to_gimbal.pitch_velocity = 0.0f;
   g_vision_to_gimbal.pitch_acceleration = 0.0f;
   g_vision_to_gimbal.fire_rate_hz = 0U;
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
 }
 
 void VisionProtocolInit(void)
@@ -174,15 +170,11 @@ void VisionProtocolRxCallback(uint8_t *rx_buffer, uint16_t rx_length)
     }
 
     uint32_t now_tick = HAL_GetTick();
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
+    uint32_t primask = BspEnterCritical();
     memcpy(&g_vision_to_gimbal, &frame, sizeof(g_vision_to_gimbal));
     s_last_rx_tick_ms = now_tick;
     s_vision_stats.rx_frame_count++;
-    if (primask == 0U)
-    {
-      __enable_irq();
-    }
+    BspExitCritical(primask);
     PeripheralGuardFeed(&g_vision_guard, now_tick);
   }
 
@@ -220,14 +212,10 @@ bool VisionProtocolSampleCommand(VisionToGimbal *out, float max_extrapolate_s)
   }
 
   uint32_t rx_tick = 0U;
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   memcpy(out, &g_vision_to_gimbal, sizeof(*out));
   rx_tick = s_last_rx_tick_ms;
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
 
   if (!VisionProtocolFrameIsValid(out))
   {
@@ -309,8 +297,7 @@ void VisionProtocolUpdateGimbalState(uint8_t mode, const float q[4], float yaw,
   float safe_pitch = isfinite(pitch) ? pitch : 0.0f;
   float safe_pitch_vel = isfinite(pitch_velocity) ? pitch_velocity : 0.0f;
 
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   g_gimbal_to_vision.head[0] = 'A';
   g_gimbal_to_vision.head[1] = 'B';
   g_gimbal_to_vision.mode = safe_mode;
@@ -331,10 +318,7 @@ void VisionProtocolUpdateGimbalState(uint8_t mode, const float q[4], float yaw,
     g_gimbal_to_vision.bullet_speed = kVisionDefaultBulletSpeed;
   }
   g_gimbal_to_vision.bullet_count = bullet_count;
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
 }
 
 /**
@@ -373,15 +357,11 @@ void VisionProtocolTransmitGimbalState(void)
   }
 
   uint8_t tx_buffer[sizeof(GimbalToVision)];
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   g_gimbal_to_vision.head[0] = 'A';
   g_gimbal_to_vision.head[1] = 'B';
   memcpy(tx_buffer, &g_gimbal_to_vision, sizeof(tx_buffer));
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
 
   uint16_t crc16 =
       GetCrc16(tx_buffer, (uint16_t)(sizeof(tx_buffer) - sizeof(uint16_t)));
@@ -407,11 +387,7 @@ void VisionProtocolGetStats(VisionProtocolStats *out)
   {
     return;
   }
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+  uint32_t primask = BspEnterCritical();
   *out = s_vision_stats;
-  if (primask == 0U)
-  {
-    __enable_irq();
-  }
+  BspExitCritical(primask);
 }
