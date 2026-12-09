@@ -38,8 +38,21 @@ typedef struct
   uint32_t Instance;
 } IWDG_HandleTypeDef;
 
+typedef struct
+{
+  uint32_t Instance;
+} GPIO_TypeDef;
+
+typedef enum
+{
+  GPIO_PIN_RESET = 0,
+  GPIO_PIN_SET = 1,
+} GPIO_PinState;
+
 uint32_t HAL_GetTick(void);
 void HAL_Delay(uint32_t delay_ms);
+void HAL_GPIO_WritePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin,
+                       GPIO_PinState PinState);
 
 void HostResetEnv(void);
 void HostSetTick(uint32_t tick_ms);

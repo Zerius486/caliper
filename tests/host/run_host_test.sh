@@ -38,6 +38,7 @@ gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror \
   caliper/src/algorithm/*.c \
   caliper/src/bsp/bsp_stream.c \
   caliper/src/device/dev_peripheral.c \
+  caliper/src/device/dev_bmi088.c \
   caliper/src/device/dev_dji_motor.c \
   caliper/src/device/dev_dm_motor.c \
   caliper/src/device/dev_lk_motor.c \

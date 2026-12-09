@@ -22,7 +22,7 @@ int main(void)
   float a[3] = {0.0f, 0.0f, 9.81f};
   for (int i = 0; i < 100; ++i)
   {
-    assert(ImuEkfStep(&ekf, g, a) == ARM_MATH_SUCCESS);
+    assert(ImuEkfStep(&ekf, g, a) == kAlgMatrixOk);
   }
 
   PowerBudgetConfig pc;
