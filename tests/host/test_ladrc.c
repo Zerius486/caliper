@@ -165,6 +165,44 @@ static void TestLadrcClosedLoop1stAnd2nd(void)
   assert(!LadrcSetB0(&pos_ladrc, 0.0f));
   assert(LadrcSetPeriodMs(&pos_ladrc, 2U));
   assert(NearF(pos_ladrc.sampling_time, 0.002f, 1e-6f));
+
+  /* Dual-semantics feedforward: ref_ddot stays inside u_prev (not fought by LESO),
+     while ff_disturbance cancels constant load and keeps LESO z3 near 0. */
+  LadrcConfig cfg_ff;
+  LadrcConfigInit(&cfg_ff, kLadrcOrder2nd, 120.0f, 30.0f, 80.0f, dt, 20.0f);
+  LadrcObject ladrc_ff;
+  assert(LadrcInit(&ladrc_ff, &cfg_ff));
+
+  float y = 0.0f;
+  float y_dot = 0.0f;
+  const float b_true = 80.0f;
+  const float d_known = -40.0f; /* cancelled by ff_dist = +0.5 A */
+  const float ff_dist = -d_known / b_true;
+  float max_err = 0.0f;
+  for (int k = 0; k < 1500; ++k)
+  {
+    float t = (float)k * dt;
+    float w = 4.0f;
+    float r = 1.0f * sinf(w * t);
+    float r_dot = 1.0f * w * cosf(w * t);
+    float r_ddot = -1.0f * w * w * sinf(w * t);
+    float u = LadrcCalculateFull(&ladrc_ff, r, r_dot, r_ddot, ff_dist, y);
+    for (int s = 0; s < 5; ++s)
+    {
+      float acc = b_true * u + d_known;
+      y_dot += acc * (dt / 5.0f);
+      y += y_dot * (dt / 5.0f);
+    }
+    if (k >= 500)
+    {
+      max_err = fmaxf(max_err, fabsf(r - y));
+    }
+  }
+  assert(max_err < 0.02f);
+  assert(fabsf(ladrc_ff.z3) < 2.0f);
+  assert(NearF(ladrc_ff.ff_dist_prev, ff_dist, 1e-5f));
+  LadrcTrackTotalOutput(&ladrc_ff, 1.5f);
+  assert(NearF(ladrc_ff.u_prev, 1.5f - ff_dist, 1e-5f));
 }
 
 static void TestDjiMotorsWithLadrc(void)
@@ -253,9 +291,16 @@ static void TestDjiMotorsWithLadrc(void)
   /* Shortest target branch is -0.18 rad (< current 0.1 rad), so feedback command < feedforward 0.2 A */
   assert(gm6020.state.given_current < 0.2f);
 
-  /* Runtime tuning & external power-limit tracking */
+  /* Runtime tuning, dual-semantics feedforward & external power-limit tracking */
   assert(DjiMotorSetLadrcBandwidth(&m3508, 130.0f, 35.0f));
   assert(DjiMotorSetLadrcB0(&m3508, 110.0f));
+  DjiMotorSetLadrcFeedforward(&gm6020, 1.5f, 10.0f, 0.3f);
+  assert(NearF(gm6020.state.ff_omega, 1.5f, 1e-5f));
+  assert(NearF(gm6020.state.ff_accel, 10.0f, 1e-5f));
+  assert(NearF(gm6020.state.ff_current, 0.3f, 1e-5f));
+  DjiMotorCurrentCalculate(&gm6020);
+  DjiMotorTrackOutput(&gm6020, 1.2f);
+  assert(NearF(gm6020.state.ladrc_loop.u_prev, 0.9f, 1e-5f));
   DjiMotorTrackOutput(&m3508, 2.5f);
   assert(NearF(m3508.state.ladrc_loop.u_prev, 2.5f, 1e-5f));
 

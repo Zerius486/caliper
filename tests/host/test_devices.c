@@ -106,6 +106,15 @@ static void TestDjiMotors(void)
   assert(NearF(gm.state.continuous_angle, angle_init, 1e-4f));
 
   /* Enable and verify calculation + big-endian packing + feedforward */
+  DjiMotorSnapshot dji_snap;
+  assert(!DjiMotorGetSnapshot(NULL, &dji_snap));
+  assert(!DjiMotorGetSnapshot(&gm, NULL));
+  assert(DjiMotorGetSnapshot(&gm, &dji_snap));
+  assert(dji_snap.total_round == 0);
+  assert(NearF(dji_snap.continuous_angle, angle_init, 1e-4f));
+  assert(NearF(dji_snap.temperature, 43.0f, 1e-4f));
+  assert(dji_snap.guard_state == kPeripheralStateDisabled);
+
   assert(DjiMotorEnable(&gm));
   DjiMotorSetFeedforward(&gm, 1.0f, 0.25f);
   gm.state.given_angle = gm.state.continuous_angle + 0.5f;
@@ -236,11 +245,20 @@ static void TestDmMotors(void)
   float decoded_pos = (float)pos_u * 25.0f / 65535.0f - 12.5f;
   assert(NearF(decoded_pos, -9.0f, 0.01f));
 
-  /* Fault error_code >= 0x08 triggers Fault and blocks Enable */
+  /* Fault error_code >= 0x08 triggers Fault, blocks Enable, and does not corrupt valid omega/torque */
+  DmMotorSnapshot dm_before;
+  assert(DmMotorGetSnapshot(&dm, &dm_before));
   HostAdvanceTick(2U);
-  BuildDmRxFrame(1U, 0x0AU, -10.0f, 0.0f, 0.0f, 12.5f, 45.0f, 54.0f, rx);
+  BuildDmRxFrame(1U, 0x0AU, -10.0f, 40.0f, 30.0f, 12.5f, 45.0f, 54.0f, rx);
   DmMotorUpdate(&dm, rx);
   assert(PeripheralIsFault(&dm.guard));
+  DmMotorSnapshot dm_fault;
+  assert(DmMotorGetSnapshot(&dm, &dm_fault));
+  assert(dm_fault.error_code == 0x0AU);
+  assert(dm_fault.guard_state == kPeripheralStateFault);
+  assert(NearF(dm_fault.omega, dm_before.omega, 1e-6f));
+  assert(NearF(dm_fault.torque, dm_before.torque, 1e-6f));
+  assert(dm_fault.wraps == dm_before.wraps);
   DmMotorPackEnable(&dm, tx);
   assert(tx[7] == (uint8_t)kDmMotorCommandDisable);
 
@@ -289,6 +307,12 @@ static void TestLkMotors(void)
   assert(m1.guard.state == kPeripheralStateDisabled);
   assert(m1.state.temperature == 40U);
   assert(m1.state.current_units == 500);
+  LkMotorSnapshot lk_snap;
+  assert(!LkMotorGetSnapshot(NULL, &lk_snap));
+  assert(LkMotorGetSnapshot(&m1, &lk_snap));
+  assert(lk_snap.temperature == 40U);
+  assert(lk_snap.current_units == 500);
+  assert(lk_snap.guard_state == kPeripheralStateDisabled);
 
   /* Cross 60000 -> 1000 => +1 round */
   HostAdvanceTick(2U);
@@ -364,6 +388,16 @@ static void TestDt7Remote(void)
 
   assert(Dt7FrameCount() == 1U);
   assert(Dt7LastUpdateTick() == 25U);
+  Dt7Snapshot dt7_snap;
+  assert(!Dt7GetSnapshot(NULL));
+  assert(Dt7GetSnapshot(&dt7_snap));
+  assert(dt7_snap.frame_count == 1U);
+  assert(dt7_snap.last_update_tick == 25U);
+  assert(dt7_snap.rocker.ch0 == 660);
+  assert(dt7_snap.rocker.wheel == 200);
+  assert(dt7_snap.mouse.x == -120);
+  assert(dt7_snap.key.w == 1U);
+  assert(dt7_snap.guard_state == kPeripheralStateDisabled);
   assert(g_dt7_object.rocker.ch0 == 660);
   assert(g_dt7_object.rocker.ch1 == -660);
   assert(g_dt7_object.rocker.ch2 == 0);
@@ -410,6 +444,22 @@ static bool s_mock_gyro_cs_low = false;
 static bool s_mock_spi_fail = false;
 static uint8_t s_mock_accel_regs[128] = {0};
 static uint8_t s_mock_gyro_regs[128] = {0};
+static uint32_t s_mock_temp_read_count = 0U;
+static int16_t s_mock_gyro_raw[3] = {0};
+static bool s_mock_heater_pwm_inited = false;
+static bool s_mock_heater_inited_before_cal = false;
+static uint32_t s_mock_accel_read_count = 0U;
+
+void PwmInit(TIM_HandleTypeDef *htim, uint32_t channel)
+{
+  (void)htim;
+  (void)channel;
+  s_mock_heater_pwm_inited = true;
+  if (s_mock_accel_read_count == 0U)
+  {
+    s_mock_heater_inited_before_cal = true;
+  }
+}
 
 void HAL_GPIO_WritePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin,
                        GPIO_PinState PinState)
@@ -452,12 +502,14 @@ HAL_StatusTypeDef SpiTransmitReceiveBlocking(SPI_HandleTypeDef *hspi,
     {
       if (reg == 0x12U && length >= 8U)
       {
+        s_mock_accel_read_count++;
         /* az = +5467 -> ~9.81 m/s^2 at 6g range */
         rx_data[6] = 0x5BU;
         rx_data[7] = 0x15U;
       }
       else if (reg == 0x22U && length >= 4U)
       {
+        s_mock_temp_read_count++;
         /* temp = 25 degC */
         rx_data[2] = 0x02U;
         rx_data[3] = 0x00U;
@@ -477,6 +529,15 @@ HAL_StatusTypeDef SpiTransmitReceiveBlocking(SPI_HandleTypeDef *hspi,
     else if (is_read && length >= 2U)
     {
       rx_data[1] = s_mock_gyro_regs[reg];
+      if (reg == 0x00U && length >= 9U)
+      {
+        rx_data[3] = (uint8_t)((uint16_t)s_mock_gyro_raw[0] & 0xFFU);
+        rx_data[4] = (uint8_t)((uint16_t)s_mock_gyro_raw[0] >> 8);
+        rx_data[5] = (uint8_t)((uint16_t)s_mock_gyro_raw[1] & 0xFFU);
+        rx_data[6] = (uint8_t)((uint16_t)s_mock_gyro_raw[1] >> 8);
+        rx_data[7] = (uint8_t)((uint16_t)s_mock_gyro_raw[2] & 0xFFU);
+        rx_data[8] = (uint8_t)((uint16_t)s_mock_gyro_raw[2] >> 8);
+      }
     }
   }
   return HAL_OK;
@@ -488,6 +549,11 @@ static void TestBmi088Driver(void)
   s_mock_accel_cs_low = false;
   s_mock_gyro_cs_low = false;
   s_mock_spi_fail = false;
+  s_mock_temp_read_count = 0U;
+  s_mock_accel_read_count = 0U;
+  s_mock_heater_pwm_inited = false;
+  s_mock_heater_inited_before_cal = false;
+  memset(s_mock_gyro_raw, 0, sizeof(s_mock_gyro_raw));
   memset(s_mock_accel_regs, 0, sizeof(s_mock_accel_regs));
   memset(s_mock_gyro_regs, 0, sizeof(s_mock_gyro_regs));
   s_mock_accel_regs[0x00U] = 0x1EU;
@@ -529,19 +595,44 @@ static void TestBmi088Driver(void)
   imu_cfg.heater_htim = &htim3_mock;
   imu_cfg.heater_channel = 4U;
   imu_cfg.heater_target_temperature = 40.0f;
+  imu_cfg.temp_read_divider = 10U;
+  imu_cfg.zupt_window_ms = 50U;
 
   assert(Bmi088ImuInit(&bmi, &hspi2_mock, &imu_cfg) == kBmi088NoError);
+  assert(s_mock_heater_pwm_inited);
+  assert(s_mock_heater_inited_before_cal);
   assert(bmi.is_inited);
   assert(bmi.calibration.is_valid);
   assert(NearF(bmi.g_norm, 9.81f, 0.05f));
   assert(bmi.guard.state == kPeripheralStateEnabled);
 
-  HostAdvanceTick(1U);
-  assert(Bmi088ImuUpdate(&bmi) == kBmi088NoError);
+  Quaternion q = Bmi088ImuGetQuaternion(&bmi);
+  assert(NearF(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z, 1.0f, 1e-4f));
+
+  /* Verify temperature read decimation (divider=10 over 100 updates => 10 reads) */
+  uint32_t temp_reads_before = s_mock_temp_read_count;
+  bmi.temp_read_counter = 0U;
+  for (int i = 0; i < 100; ++i)
+  {
+    HostAdvanceTick(1U);
+    assert(Bmi088ImuUpdate(&bmi) == kBmi088NoError);
+  }
+  assert((s_mock_temp_read_count - temp_reads_before) == 10U);
   assert(bmi.is_data_ready);
   assert(NearF(bmi.temperature, 25.0f, 0.5f));
   assert(NearF(bmi.accel[2], 9.81f, 0.05f));
   assert(Bmi088HeaterControl(&bmi) > 0.0f);
+
+  /* Stationary ZUPT converges small yaw gyro bias */
+  s_mock_gyro_raw[2] = 15; /* ~0.016 rad/s < 0.03 rad/s threshold */
+  bmi.zupt_stationary_ms = 0.0f;
+  for (int i = 0; i < 150; ++i)
+  {
+    HostAdvanceTick(1U);
+    assert(Bmi088ImuUpdate(&bmi) == kBmi088NoError);
+  }
+  assert(bmi.zupt_active);
+  assert(NearF(bmi.gyro_bias[2], 15.0f * bmi.gyro_sensitivity, 0.005f));
 
   /* SPI failure triggers PeripheralGuard fault */
   s_mock_spi_fail = true;

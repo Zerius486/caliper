@@ -38,9 +38,11 @@ Device 使用 BSP 通信，也可组合算法；Application 组织设备和控�
 
 各电机、BMI088、DT7 及裁判系统均内嵌 `PeripheralGuard`（`dev_peripheral.h`，状态流转见[外设状态机设计图](peripheral_state_machine.pdf)）。初始化后外设默认处于待命流程；收到有效反馈（IMU 完成初始化/标定）后，需显式调用使能接口才允许输出非零控制量，未使能、离线或故障状态下控制/打包接口均自动归零输出。
 
-- 大疆电机：`DjiMotorEnable()` / `DjiMotorDisable()`
-- 瓴控电机：`LkMotorEnable()` / `LkMotorDisable()`
-- 达妙电机：`DmMotorPackEnable()` / `DmMotorPackDisable()`
+- 大疆电机：`DjiMotorEnable()` / `DjiMotorDisable()`，跨线程读取反馈使用 `DjiMotorGetSnapshot()`
+- 瓴控电机：`LkMotorEnable()` / `LkMotorDisable()`，跨线程读取反馈使用 `LkMotorGetSnapshot()`
+- 达妙电机：`DmMotorPackEnable()` / `DmMotorPackDisable()`，跨线程读取反馈使用 `DmMotorGetSnapshot()`
+- 遥控器：`Dt7GetSnapshot()` 原子读取摇杆、键鼠与守护状态
+- BMI088：`Bmi088ImuInit()` 支持先启加热（可选 `heater_warmup_timeout_ms` 预热等待）再执行标定；`Bmi088SetTempReadDivider()` 控制温度寄存器读取与恒温 PID 降频（默认 50 分频、首拍必读）；`Bmi088ImuGetQuaternion()` 读取无奇点 ESKF 四元数，`Bmi088ImuSetZuptEnabled()` 控制保守静止 ZUPT
 - 通用外设：`PeripheralGuardEnable()` / `PeripheralGuardDisable()`
 
 通过 `PeripheralManagerRegister(&dev.guard, is_critical)` 登记外设后，标记为 `is_critical = true` 的关键外设一旦故障或超时离线，`ManagerTaskLoop()` 会自动触发全局急停（`PeripheralManagerEmergencyStopAll()`）。
@@ -131,7 +133,7 @@ SteerSpeedCorrect(&chassis.state, angle, angle_scale, drive_speed);
 
 可使用 `bsp_stream.h` 处理分包/粘包，使用 `alg_crc.h` 校验。板间消息、调试观测和整定命令均由应用按需求定义。
 
-裁判系统协议已按 **RoboMaster 2027 通信协议 V1.0.0** 适配（`0x0001`–`0x0311`，移除了已废弃的 `0x0102`、`0x0205`），通过 `RefereePackFrame()` 打包，或通过 `RefereeSend()` 打包并提交 UART DMA 发送。`RefereeSend()` 返回 `true` 表示已提交，不表示传输已完成；串口忙或提交失败时返回 `false`，后续发送时机由应用安排。默认按高校联盟赛（`RMUL`）编译，可通过 `cmake --preset Debug -DREFEREE_MODE=RMUC` 切换为高校超级对抗赛（`RMUC`），两套模式的差异（如 `0x0101`/`0x0209` 位域及飞镖/雷达专属命令）由 `REFEREE_MODE_RMUL` / `REFEREE_MODE_RMUC` 编译期隔离。
+裁判系统协议已按 **RoboMaster 2027 通信协议 V1.0.0** 适配（`0x0001`–`0x0311`，移除了已废弃的 `0x0102`、`0x0205`），通过 `RefereePackFrame()` 打包，或通过 `RefereeSend()` 打包并提交 UART DMA 发送。`RefereeSend()` 返回 `true` 表示已提交，不表示传输已完成；串口忙或提交失败时返回 `false`，后续发送时机由应用安排。高优先级控制任务读取裁判系统数据时应使用 `RefereeGet*()` 原子快照接口（如 `RefereeGetPowerHeat()`、`RefereeGetRobotState()`、`RefereeGetShootData()`、`RefereeGetInteractiveData()`），避免被 `Manager`（`osPriorityBelowNormal`）写入打断撕裂。默认按高校联盟赛（`RMUL`）编译，可通过 `cmake --preset Debug -DREFEREE_MODE=RMUC` 切换为高校超级对抗赛（`RMUC`），两套模式的差异（如 `0x0101`/`0x0209` 位域及飞镖/雷达专属命令）由 `REFEREE_MODE_RMUL` / `REFEREE_MODE_RMUC` 编译期隔离。
 
 ## 4. 编译与测量
 

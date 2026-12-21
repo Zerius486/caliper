@@ -297,6 +297,52 @@ static void TestRefereeProtocol(void)
   assert(NearF(g_referee.shoot_data.initial_speed, 24.3f, 1e-4f));
   assert(g_referee.guard.state == kPeripheralStateDisabled);
 
+  /* Verify atomic snapshot getters */
+  RefereeGameState gs_snap = {0};
+  RefereeGameRobotState grs_snap = {0};
+  RefereePowerHeatData phd_snap = {0};
+  RefereeShootData sd_snap = {0};
+  RefereeEventData ev_snap = {0};
+  RefereeRfidStatus rfid_snap = {0};
+  assert(!RefereeGetGameState(NULL, &gs_snap));
+  assert(!RefereeGetPowerHeat(&g_referee, NULL));
+  assert(RefereeGetGameState(&g_referee, &gs_snap));
+  assert(gs_snap.stage_remain_time == 123U);
+  assert(RefereeGetRobotState(&g_referee, &grs_snap));
+  assert(grs_snap.chassis_power_limit == 80U);
+  assert(RefereeGetPowerHeat(&g_referee, &phd_snap));
+  assert(phd_snap.buffer_energy == 45U);
+  assert(RefereeGetShootData(&g_referee, &sd_snap));
+  assert(sd_snap.launching_frequency == 12U);
+  assert(RefereeGetEventData(&g_referee, &ev_snap));
+  assert(ev_snap.bits.supply_zone == 1U);
+  assert(RefereeGetRfidStatus(&g_referee, &rfid_snap));
+  assert(rfid_snap.bits.supply_zone == 1U);
+#if defined(REFEREE_MODE_RMUC) && (REFEREE_MODE_RMUC != 0)
+  RefereeDartInfo di_snap = {0};
+  RefereeRadarMarkData rmd_snap = {0};
+  assert(RefereeGetDartInfo(&g_referee, &di_snap));
+  assert(di_snap.dart_remaining_time == 15U);
+  assert(RefereeGetRadarMarkData(&g_referee, &rmd_snap));
+  assert(rmd_snap.mark_progress == 95U);
+#endif
+
+  /* Interactive header + payload compound snapshot */
+  uint8_t inter_payload[sizeof(RefereeInteractiveHeader) + 4U] = {
+      0x01U, 0x01U, 0x03U, 0x00U, 0x03U, 0x01U, 0xAAU, 0xBBU, 0xCCU, 0xDDU};
+  uint8_t inter_frame[64];
+  assert(RefereePackFrame(&g_referee, kRefereeCmdStudentInteractive,
+                          inter_payload, sizeof(inter_payload), inter_frame,
+                          sizeof(inter_frame), &flen));
+  RefereeRxCallback(&g_referee, inter_frame, flen);
+  RefereeUpdate(&g_referee);
+  RefereeInteractiveHeader ih_snap = {0};
+  RefereeInteractiveData id_snap = {0};
+  assert(RefereeGetInteractiveData(&g_referee, &ih_snap, &id_snap));
+  assert(ih_snap.data_cmd_id == 0x0101U);
+  assert(id_snap.length == 4U && id_snap.data[0] == 0xAAU &&
+         id_snap.data[3] == 0xDDU);
+
   /* Corrupt CRC16 frame is dropped */
   uint8_t bad_frame[32];
   assert(RefereePackFrame(&g_referee, kRefereeCmdGameState, (const uint8_t *)&gs, sizeof(gs), bad_frame, sizeof(bad_frame), &flen));

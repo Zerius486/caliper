@@ -9,6 +9,7 @@
 #include "alg_euler.h"
 #include "alg_feedforward.h"
 #include "alg_imu_ekf.h"
+#include "alg_imu_eskf.h"
 #include "alg_kf.h"
 #include "alg_kinetics.h"
 #include "alg_lpf.h"
@@ -191,18 +192,29 @@ static void TestDobAndFeedforward(void)
   GimbalFeedforwardOutput out = GimbalFeedforwardCalculate(&ff, 2.0f, 10.0f, 0.0f, 0.001f);
   assert(NearF(out.omega_ff, 1.8f, 1e-4f));
   /* output_ff = 0.05*10 + 0.1*2 + 0.2*tanh(20) + 0.5*cos(0) ~= 1.4 */
+  assert(NearF(out.accel_ff, 0.5f, 1e-4f));
+  assert(NearF(out.dist_ff, 0.9f, 0.02f));
   assert(NearF(out.output_ff, 1.4f, 0.02f));
 
   GimbalFeedforwardSetEnabled(&ff, false);
   out = GimbalFeedforwardCalculate(&ff, 2.0f, 10.0f, 0.0f, 0.001f);
   assert(NearF(out.omega_ff, 0.0f, 1e-6f));
+  assert(NearF(out.accel_ff, 0.0f, 1e-6f));
+  assert(NearF(out.dist_ff, 0.0f, 1e-6f));
   assert(NearF(out.output_ff, 0.0f, 1e-6f));
 
-  SysidModel ready_model = {.inertia = 0.02f, .viscous = 0.03f, .friction = 0.1f, .status = kSysidModelReady};
+  SysidModel ready_model = {.inertia = 0.02f,
+                            .viscous = 0.03f,
+                            .friction = 0.1f,
+                            .gravity_amplitude = 0.8f,
+                            .gravity_zero_angle = 0.25f,
+                            .status = kSysidModelReady};
   assert(GimbalFeedforwardLoadSysidModel(&ff, &ready_model, 0.5f));
   assert(NearF(ff.config.ka_acc, 0.01f, 1e-5f));
   assert(NearF(ff.config.kv_viscous, 0.015f, 1e-5f));
   assert(NearF(ff.config.kc_coulomb, 0.05f, 1e-5f));
+  assert(NearF(ff.config.kg_gravity, 0.4f, 1e-5f));
+  assert(NearF(ff.config.gravity_zero_angle, 0.25f, 1e-5f));
 }
 
 static void TestAttitudeKfAndEkf(void)
@@ -238,7 +250,7 @@ static void TestAttitudeKfAndEkf(void)
   assert(NearF(kf.xhat_data[0], 5.0f, 0.05f));
   assert(kf.p_data[0] > 0.0f);
 
-  /* IMU EKF tilted roll tracking */
+  /* IMU EKF tilted roll tracking + ZUPT yaw bias observability */
   ImuEkfObject ekf;
   assert(ImuEkfInit(&ekf, 0.002f, 9.81f) == 0);
   float g[3] = {0.0f, 0.0f, 0.0f};
@@ -252,6 +264,54 @@ static void TestAttitudeKfAndEkf(void)
   ImuEkfGetEuler(&ekf, &r, &p, &y);
   assert(isfinite(r) && isfinite(p) && isfinite(y));
   assert(NearF(r, roll_true, 0.05f));
+
+  float g_bias_meas[3] = {0.01f, -0.02f, 0.05f};
+  for (int i = 0; i < 200; ++i)
+  {
+    assert(ImuEkfUpdateZupt(&ekf, g_bias_meas, 1.0e-4f) == kAlgMatrixOk);
+  }
+  float ekf_bias[3] = {0};
+  ImuEkfGetGyroBias(&ekf, ekf_bias);
+  assert(NearF(ekf_bias[2], 0.05f, 0.005f));
+
+  /* IMU ESKF: tilted roll/pitch convergence, singularity-free +-90 deg pitch, and ZUPT */
+  ImuEskfObject eskf;
+  assert(ImuEskfInit(&eskf, 0.002f, 9.81f) == 0);
+  for (int i = 0; i < 1500; ++i)
+  {
+    assert(ImuEskfStep(&eskf, g, a) == kAlgMatrixOk);
+  }
+  float es_r = 0.0f, es_p = 0.0f, es_y = 0.0f;
+  ImuEskfGetEuler(&eskf, &es_r, &es_p, &es_y);
+  assert(isfinite(es_r) && isfinite(es_p) && isfinite(es_y));
+  assert(NearF(es_r, roll_true, 0.05f));
+
+  /* Pitch passing through +90 deg remains finite and unit-norm */
+  ImuEskfSetEuler(&eskf, 0.0f, 1.45f, 0.0f);
+  float g_pitch_up[3] = {0.0f, 0.5f, 0.0f};
+  float a_vert[3] = {-9.81f, 0.0f, 0.0f};
+  for (int i = 0; i < 250; ++i)
+  {
+    assert(ImuEskfStep(&eskf, g_pitch_up, a_vert) == kAlgMatrixOk);
+    Quaternion sq = ImuEskfGetQuaternion(&eskf);
+    assert(isfinite(sq.w) && isfinite(sq.x) && isfinite(sq.y) && isfinite(sq.z));
+    assert(NearF(sq.w * sq.w + sq.x * sq.x + sq.y * sq.y + sq.z * sq.z, 1.0f,
+                 1e-4f));
+  }
+
+  /* ESKF ZUPT yaw bias convergence */
+  ImuEskfReset(&eskf);
+  float a_level[3] = {0.0f, 0.0f, 9.81f};
+  for (int i = 0; i < 200; ++i)
+  {
+    assert(ImuEskfStep(&eskf, g_bias_meas, a_level) == kAlgMatrixOk);
+    assert(ImuEskfUpdateZupt(&eskf, g_bias_meas, 1.0e-4f) == kAlgMatrixOk);
+  }
+  float eskf_bias[3] = {0};
+  ImuEskfGetGyroBias(&eskf, eskf_bias);
+  assert(NearF(eskf_bias[0], 0.01f, 0.005f));
+  assert(NearF(eskf_bias[1], -0.02f, 0.005f));
+  assert(NearF(eskf_bias[2], 0.05f, 0.005f));
 }
 
 static void TestChassisKineticsAndMotion(void)
@@ -379,6 +439,21 @@ static void TestPowerControl(void)
   {
     assert(NearF(alloc[i], desired[i], 1e-4f));
   }
+
+  /* Mixed driving + braking quadrants strictly preserve force direction ratio */
+  float desired_mix[4] = {15.0f, 10.0f, -8.0f, -4.0f};
+  float omegas_mix[4] = {12.0f, 12.0f, 12.0f, 12.0f};
+  float budget_mix = 45.0f;
+  float p_mix = PowerAllocate(models, desired_mix, omegas_mix, NULL, 4U,
+                              budget_mix, kPowerAllocProportional, alloc);
+  assert(p_mix <= budget_mix + 1e-2f);
+  assert(PowerEstimateTotal(models, alloc, omegas_mix, 4U) <= budget_mix + 1e-2f);
+  float ratio0 = alloc[0] / desired_mix[0];
+  assert(ratio0 > 0.0f && ratio0 < 1.0f);
+  for (int i = 1; i < 4; ++i)
+  {
+    assert(NearF(alloc[i] / desired_mix[i], ratio0, 1e-4f));
+  }
 }
 
 static void TestSysidAndPrediction(void)
@@ -444,6 +519,65 @@ static void TestSysidAndPrediction(void)
   assert(SysidPredictionGetResult(&pred, &pred_res));
   assert(pred_res.velocity_fitness > 0.9f);
   assert(pred_res.velocity_rmse < 0.2f);
+
+  /* Gravity basis identification: kSysidGravityCosSin with non-zero zero_angle */
+  const float kg_true = 1.2f;
+  const float theta0_true = 0.35f;
+  SysidConfig gcfg = cfg;
+  gcfg.gravity_mode = kSysidGravityCosSin;
+  SysidObject gsysid;
+  assert(SysidInit(&gsysid, &gcfg));
+  float theta = -0.3f;
+  omega = 0.0f;
+  for (int k = 0; k < 2500; ++k)
+  {
+    float t = (float)k * dt;
+    float grav = kg_true * cosf(theta + theta0_true);
+    float cmd_i = grav + 1.8f * sinf(2.0f * (float)M_PI * 2.0f * t) +
+                  1.0f * sinf(2.0f * (float)M_PI * 5.0f * t);
+    const int substeps = 10;
+    float sub_dt = dt / (float)substeps;
+    for (int s = 0; s < substeps; ++s)
+    {
+      float dir = fminf(fmaxf(omega / (0.01f * gcfg.omega_scale), -1.0f), 1.0f);
+      float g_cur = kg_true * cosf(theta + theta0_true);
+      float domega = (cmd_i - g_cur - b_true * omega - fc_true * dir) / j_true;
+      omega += domega * sub_dt;
+      theta += omega * sub_dt;
+    }
+    (void)SysidUpdateWithAngle(&gsysid, cmd_i, omega, theta);
+  }
+  SysidModel gmodel = {0};
+  assert(SysidGetModel(&gsysid, &gmodel));
+  assert(gmodel.status == kSysidModelReady);
+  assert(NearF(gmodel.inertia, j_true, 0.005f));
+  assert(NearF(gmodel.gravity_amplitude, kg_true, 0.15f));
+  assert(NearF(gmodel.gravity_zero_angle, theta0_true, 0.15f));
+
+  SysidPrediction gpred;
+  assert(SysidPredictionInit(&gpred, &gcfg, &gmodel));
+  theta = -0.2f;
+  omega = 0.0f;
+  for (int k = 0; k < 1500; ++k)
+  {
+    float t = (float)k * dt;
+    float grav = kg_true * cosf(theta + theta0_true);
+    float cmd_i = grav + 1.8f * sinf(2.0f * (float)M_PI * 2.2f * t);
+    const int substeps = 10;
+    float sub_dt = dt / (float)substeps;
+    for (int s = 0; s < substeps; ++s)
+    {
+      float dir = fminf(fmaxf(omega / (0.01f * gcfg.omega_scale), -1.0f), 1.0f);
+      float g_cur = kg_true * cosf(theta + theta0_true);
+      float domega = (cmd_i - g_cur - b_true * omega - fc_true * dir) / j_true;
+      omega += domega * sub_dt;
+      theta += omega * sub_dt;
+    }
+    (void)SysidPredictionUpdateWithAngle(&gpred, cmd_i, omega, theta);
+  }
+  SysidModel gpred_res = {0};
+  assert(SysidPredictionGetResult(&gpred, &gpred_res));
+  assert(gpred_res.velocity_fitness > 0.9f);
 }
 
 static void TestMatrix(void)

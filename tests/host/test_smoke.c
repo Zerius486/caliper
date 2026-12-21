@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <math.h>
 #include "alg_imu_ekf.h"
+#include "alg_imu_eskf.h"
 #include "alg_motion.h"
 #include "alg_power.h"
 #include "app_config.h"
@@ -23,6 +24,13 @@ int main(void)
   for (int i = 0; i < 100; ++i)
   {
     assert(ImuEkfStep(&ekf, g, a) == kAlgMatrixOk);
+  }
+
+  ImuEskfObject eskf;
+  assert(ImuEskfInit(&eskf, 0.001f, 9.81f) == 0);
+  for (int i = 0; i < 100; ++i)
+  {
+    assert(ImuEskfStep(&eskf, g, a) == kAlgMatrixOk);
   }
 
   PowerBudgetConfig pc;
