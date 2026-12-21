@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "alg_crc.h"
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
 // 编译期校验 2027 V1.0.0 协议所有线协议结构体字节长度
@@ -128,7 +129,22 @@ static void RefereeCopyData(void *destination, uint16_t destination_size,
   {
     return;
   }
+  uint32_t primask = BspEnterCritical();
   memcpy(destination, source, destination_size);
+  BspExitCritical(primask);
+}
+
+static bool RefereeReadSnapshot(const RefereeObject *referee, const void *src,
+                                void *dst, size_t size)
+{
+  if (referee == NULL || src == NULL || dst == NULL || size == 0U)
+  {
+    return false;
+  }
+  uint32_t primask = BspEnterCritical();
+  memcpy(dst, src, size);
+  BspExitCritical(primask);
+  return true;
 }
 
 /**
@@ -359,17 +375,19 @@ void RefereeUpdate(RefereeObject *referee)
     {
       if (data_length >= sizeof(referee->interactive_header))
       {
-        RefereeCopyData(&referee->interactive_header,
-                        sizeof(referee->interactive_header), data, data_length);
         uint16_t payload_length =
             (uint16_t)(data_length - sizeof(referee->interactive_header));
         if (payload_length > kRefereeMaxInteractiveDataLength)
         {
           payload_length = kRefereeMaxInteractiveDataLength;
         }
+        uint32_t primask = BspEnterCritical();
+        memcpy(&referee->interactive_header, data,
+               sizeof(referee->interactive_header));
         memcpy(referee->interactive_data.data,
                &data[sizeof(referee->interactive_header)], payload_length);
         referee->interactive_data.length = payload_length;
+        BspExitCritical(primask);
       }
       break;
     }
@@ -396,8 +414,10 @@ void RefereeUpdate(RefereeObject *referee)
       {
         copy_length = kRefereeCustomDataMaxLength;
       }
+      uint32_t primask = BspEnterCritical();
       memcpy(referee->custom_robot_data.data, data, copy_length);
       referee->custom_robot_data.length = copy_length;
+      BspExitCritical(primask);
       break;
     }
     case kRefereeCmdCustomRobotCmd:
@@ -407,8 +427,10 @@ void RefereeUpdate(RefereeObject *referee)
       {
         copy_length = kRefereeCustomCmdMaxLength;
       }
+      uint32_t primask = BspEnterCritical();
       memcpy(referee->custom_robot_cmd.data, data, copy_length);
       referee->custom_robot_cmd.length = copy_length;
+      BspExitCritical(primask);
       break;
     }
     default:
@@ -494,4 +516,212 @@ bool RefereeSend(RefereeObject *referee, uint16_t cmd_id, const uint8_t *data,
   }
 
   return UartTransmitTry(referee->tx_huart, referee->tx_buffer, frame_length);
+}
+
+bool RefereeGetGameState(const RefereeObject *referee, RefereeGameState *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->game_state : NULL, out,
+                             sizeof(*out));
+}
+
+bool RefereeGetGameResult(const RefereeObject *referee, RefereeGameResult *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->game_result : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetGameRobotHp(const RefereeObject *referee,
+                           RefereeGameRobotHp *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->game_robot_hp : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetEventData(const RefereeObject *referee, RefereeEventData *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->event_data : NULL, out,
+                             sizeof(*out));
+}
+
+bool RefereeGetWarning(const RefereeObject *referee, RefereeWarning *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->referee_warning : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetRobotState(const RefereeObject *referee,
+                          RefereeGameRobotState *out)
+{
+  return RefereeReadSnapshot(
+      referee, referee != NULL ? &referee->game_robot_state : NULL, out,
+      sizeof(*out));
+}
+
+bool RefereeGetPowerHeat(const RefereeObject *referee,
+                         RefereePowerHeatData *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->power_heat_data : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetRobotPosition(const RefereeObject *referee,
+                             RefereeGameRobotPosition *out)
+{
+  return RefereeReadSnapshot(
+      referee, referee != NULL ? &referee->game_robot_position : NULL, out,
+      sizeof(*out));
+}
+
+bool RefereeGetBuff(const RefereeObject *referee, RefereeBuff *out)
+{
+  return RefereeReadSnapshot(referee, referee != NULL ? &referee->buff : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetRobotHurt(const RefereeObject *referee, RefereeRobotHurt *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->robot_hurt : NULL, out,
+                             sizeof(*out));
+}
+
+bool RefereeGetShootData(const RefereeObject *referee, RefereeShootData *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->shoot_data : NULL, out,
+                             sizeof(*out));
+}
+
+bool RefereeGetProjectileAllowance(const RefereeObject *referee,
+                                   RefereeProjectileAllowance *out)
+{
+  return RefereeReadSnapshot(
+      referee, referee != NULL ? &referee->projectile_allowance : NULL, out,
+      sizeof(*out));
+}
+
+bool RefereeGetRfidStatus(const RefereeObject *referee, RefereeRfidStatus *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->rfid_status : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetGroundRobotPosition(const RefereeObject *referee,
+                                   RefereeGroundRobotPosition *out)
+{
+  return RefereeReadSnapshot(
+      referee, referee != NULL ? &referee->ground_robot_position : NULL, out,
+      sizeof(*out));
+}
+
+bool RefereeGetSentryInfo(const RefereeObject *referee, RefereeSentryInfo *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->sentry_info : NULL,
+                             out, sizeof(*out));
+}
+
+#if defined(REFEREE_MODE_RMUC) && (REFEREE_MODE_RMUC != 0)
+bool RefereeGetDartInfo(const RefereeObject *referee, RefereeDartInfo *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->dart_info : NULL, out,
+                             sizeof(*out));
+}
+
+bool RefereeGetDartClientCmd(const RefereeObject *referee,
+                             RefereeDartClientCmd *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->dart_client_cmd : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetRadarMarkData(const RefereeObject *referee,
+                             RefereeRadarMarkData *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->radar_mark_data : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetRadarInfo(const RefereeObject *referee, RefereeRadarInfo *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->radar_info : NULL, out,
+                             sizeof(*out));
+}
+#endif
+
+bool RefereeGetInteractiveData(const RefereeObject *referee,
+                               RefereeInteractiveHeader *header_out,
+                               RefereeInteractiveData *data_out)
+{
+  if (referee == NULL || (header_out == NULL && data_out == NULL))
+  {
+    return false;
+  }
+  uint32_t primask = BspEnterCritical();
+  if (header_out != NULL)
+  {
+    *header_out = referee->interactive_header;
+  }
+  if (data_out != NULL)
+  {
+    *data_out = referee->interactive_data;
+  }
+  BspExitCritical(primask);
+  return true;
+}
+
+bool RefereeGetMapCommand(const RefereeObject *referee, RefereeMapCommand *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->map_command : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetMapRobotData(const RefereeObject *referee,
+                            RefereeMapRobotData *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->map_robot_data : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetMapData(const RefereeObject *referee, RefereeMapData *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->map_data : NULL, out,
+                             sizeof(*out));
+}
+
+bool RefereeGetCustomInfo(const RefereeObject *referee, RefereeCustomInfo *out)
+{
+  return RefereeReadSnapshot(referee,
+                             referee != NULL ? &referee->custom_info : NULL,
+                             out, sizeof(*out));
+}
+
+bool RefereeGetCustomRobotData(const RefereeObject *referee,
+                               RefereeCustomRobotData *out)
+{
+  return RefereeReadSnapshot(
+      referee, referee != NULL ? &referee->custom_robot_data : NULL, out,
+      sizeof(*out));
+}
+
+bool RefereeGetCustomRobotCmd(const RefereeObject *referee,
+                              RefereeCustomRobotCmd *out)
+{
+  return RefereeReadSnapshot(
+      referee, referee != NULL ? &referee->custom_robot_cmd : NULL, out,
+      sizeof(*out));
 }

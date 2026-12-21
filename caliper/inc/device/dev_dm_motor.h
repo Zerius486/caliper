@@ -105,6 +105,23 @@ typedef struct
   PeripheralGuard guard; // 统一外设生命周期守护对象
 } DmMotor;
 
+// 达妙电机只读原子快照结构体
+typedef struct
+{
+  float raw_angle;         // 协议原始角度（rad，[-position_max, +position_max]）
+  double continuous_angle; // 多圈展开后的连续角度（rad）
+  float angle;             // 当前连续角度（rad）
+  float omega;             // 当前角速度（rad/s）
+  float torque;            // 当前力矩（Nm）
+  float temperature_mos;   // MOS温度（℃）
+  float temperature_rotor; // 转子温度（℃）
+  int32_t wraps;           // 协议边界跨圈计数
+  uint8_t error_code;      // 电机错误码
+  bool angle_initialized;  // 多圈展开初始化标志
+  bool is_enabled;         // 电机使能标志
+  PeripheralState guard_state; // 外设守护状态
+} DmMotorSnapshot;
+
 // API函数声明
 // 以下两个单位值换算接口仅用于J4310，MIT控制直接使用Nm。
 float DmMotorTorqueToCurrentUnits(float torque_nm);
@@ -114,6 +131,7 @@ void DmMotorInit(DmMotor *motor, DmMotorType type, DmMotorMode mode,
                  uint32_t id, uint32_t master_id);
 void DmMotorSetDirection(DmMotor *motor, int8_t direction);
 void DmMotorResetUnwrap(DmMotor *motor);
+bool DmMotorGetSnapshot(const DmMotor *motor, DmMotorSnapshot *out);
 void DmMotorUpdate(DmMotor *motor, const uint8_t rx_data[8]);
 void DmMotorPackCommand(DmMotor *motor, DmMotorCommand command,
                         uint8_t tx_data[8]);

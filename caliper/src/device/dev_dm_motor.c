@@ -14,7 +14,9 @@ static bool DmMotorGuardEnableHook(void *device_ptr)
   {
     return false;
   }
+  uint32_t primask = BspEnterCritical();
   motor->state.is_enabled = true;
+  BspExitCritical(primask);
   return true;
 }
 
@@ -25,11 +27,13 @@ static void DmMotorGuardDisableHook(void *device_ptr)
   {
     return;
   }
+  uint32_t primask = BspEnterCritical();
   motor->state.is_enabled = false;
   motor->state.given_omega = 0.0f;
   motor->state.given_torque = 0.0f;
   motor->state.kp = 0.0f;
   motor->state.kd = 0.0f;
+  BspExitCritical(primask);
 }
 
 static void DmMotorGuardResyncHook(void *device_ptr)
@@ -39,12 +43,19 @@ static void DmMotorGuardResyncHook(void *device_ptr)
   {
     return;
   }
+  uint32_t primask = BspEnterCritical();
   motor->state.is_enabled = false;
   motor->state.given_omega = 0.0f;
   motor->state.given_torque = 0.0f;
   motor->state.kp = 0.0f;
   motor->state.kd = 0.0f;
-  DmMotorResetUnwrap(motor);
+  motor->state.wraps = 0;
+  motor->state.raw_angle = 0.0f;
+  motor->state.previous_raw_angle = 0.0f;
+  motor->state.continuous_angle = 0.0;
+  motor->state.angle = 0.0f;
+  motor->state.angle_initialized = false;
+  BspExitCritical(primask);
 }
 
 static void DmMotorGuardOfflineHook(void *device_ptr)
@@ -208,11 +219,47 @@ void DmMotorSetDirection(DmMotor *motor, int8_t direction)
     return;
   }
   int8_t normalized = (direction < 0) ? -1 : 1;
+  uint32_t primask = BspEnterCritical();
   if (motor->direction != normalized)
   {
     motor->direction = normalized;
-    DmMotorResetUnwrap(motor);
+    motor->state.wraps = 0;
+    motor->state.raw_angle = 0.0f;
+    motor->state.previous_raw_angle = 0.0f;
+    motor->state.continuous_angle = 0.0;
+    motor->state.angle = 0.0f;
+    motor->state.angle_initialized = false;
   }
+  BspExitCritical(primask);
+}
+
+/**
+ * @brief 获取达妙电机反馈状态的原子快照（线程/ISR安全）
+ * @param motor 达妙电机对象指针
+ * @param out 输出快照指针
+ * @return true 读取成功; false 参数为空
+ */
+bool DmMotorGetSnapshot(const DmMotor *motor, DmMotorSnapshot *out)
+{
+  if (motor == NULL || out == NULL)
+  {
+    return false;
+  }
+  uint32_t primask = BspEnterCritical();
+  out->raw_angle = motor->state.raw_angle;
+  out->continuous_angle = motor->state.continuous_angle;
+  out->angle = motor->state.angle;
+  out->omega = motor->state.omega;
+  out->torque = motor->state.torque;
+  out->temperature_mos = motor->state.temperature_mos;
+  out->temperature_rotor = motor->state.temperature_rotor;
+  out->wraps = motor->state.wraps;
+  out->error_code = motor->state.error_code;
+  out->angle_initialized = motor->state.angle_initialized;
+  out->is_enabled = motor->state.is_enabled;
+  out->guard_state = motor->guard.state;
+  BspExitCritical(primask);
+  return true;
 }
 
 /**
@@ -254,71 +301,88 @@ void DmMotorUpdate(DmMotor *motor, const uint8_t rx_data[8])
   uint16_t torque =
       (uint16_t)((((uint16_t)rx_data[4] & 0x0FU) << 8) | (uint16_t)rx_data[5]);
 
-  float dir = (motor->direction < 0) ? -1.0f : 1.0f;
-  motor->state.error_code = (uint8_t)(rx_data[0] >> 4);
+  uint8_t error_code = (uint8_t)(rx_data[0] >> 4);
+  float temp_mos = (float)rx_data[6];
+  float temp_rotor = (float)rx_data[7];
+
+  uint32_t primask = BspEnterCritical();
+  int8_t direction = motor->direction;
+  float half_span = motor->limits.position_max;
+  float vel_max = motor->limits.velocity_max;
+  float torque_max = motor->limits.torque_max;
+  BspExitCritical(primask);
+
+  float dir = (direction < 0) ? -1.0f : 1.0f;
   float raw_angle =
-      dir * DmMotorUintToFloat(position, -motor->limits.position_max,
-                               motor->limits.position_max, 16);
-  motor->state.omega =
-      dir * DmMotorUintToFloat(velocity, -motor->limits.velocity_max,
-                               motor->limits.velocity_max, 12);
-  motor->state.torque =
-      dir * DmMotorUintToFloat(torque, -motor->limits.torque_max,
-                               motor->limits.torque_max, 12);
-  motor->state.temperature_mos = (float)rx_data[6];
-  motor->state.temperature_rotor = (float)rx_data[7];
+      dir * DmMotorUintToFloat(position, -half_span, half_span, 16);
+  float omega = dir * DmMotorUintToFloat(velocity, -vel_max, vel_max, 12);
+  float torque_f =
+      dir * DmMotorUintToFloat(torque, -torque_max, torque_max, 12);
 
   // 刷新通信心跳
   PeripheralGuardFeed(&motor->guard, HAL_GetTick());
 
   // 硬件错误码联动状态机（达妙协议：0=失能，1=使能，>=0x08 为过压/欠压/过流/过温等硬件故障）
-  if (motor->state.error_code >= 0x08U)
+  if (error_code >= 0x08U)
   {
-    PeripheralGuardTriggerFault(&motor->guard, motor->state.error_code);
-    // 故障帧不更新多圈展开计数，避免坏帧污染 wraps
+    primask = BspEnterCritical();
+    motor->state.error_code = error_code;
+    motor->state.temperature_mos = temp_mos;
+    motor->state.temperature_rotor = temp_rotor;
+    BspExitCritical(primask);
+    PeripheralGuardTriggerFault(&motor->guard, error_code);
+    // 故障帧不更新有效速度/力矩与多圈展开计数，避免坏帧污染状态
     return;
   }
   else if (PeripheralIsFault(&motor->guard))
   {
     PeripheralGuardClearFault(&motor->guard);
   }
-  if (motor->state.error_code == 0x00U && PeripheralIsEnabled(&motor->guard))
+  if (error_code == 0x00U && PeripheralIsEnabled(&motor->guard))
   {
     (void)PeripheralGuardDisable(&motor->guard);
   }
 
-  float half_span = motor->limits.position_max;
-  if (!isfinite(half_span) || half_span <= 0.0f || !isfinite(raw_angle) ||
-      raw_angle < -half_span || raw_angle > half_span)
-  {
-    return;
-  }
+  bool angle_valid = isfinite(half_span) && half_span > 0.0f &&
+                     isfinite(raw_angle) && raw_angle >= -half_span &&
+                     raw_angle <= half_span;
 
-  motor->state.raw_angle = raw_angle;
-  if (!motor->state.angle_initialized)
+  primask = BspEnterCritical();
+  motor->state.error_code = error_code;
+  motor->state.omega = omega;
+  motor->state.torque = torque_f;
+  motor->state.temperature_mos = temp_mos;
+  motor->state.temperature_rotor = temp_rotor;
+  if (angle_valid)
   {
-    motor->state.wraps = 0;
-    motor->state.previous_raw_angle = raw_angle;
-    motor->state.continuous_angle = (double)raw_angle;
-    motor->state.angle_initialized = true;
-  }
-  else
-  {
-    double span = 2.0 * (double)half_span;
-    double delta = (double)raw_angle - (double)motor->state.previous_raw_angle;
-    if (delta < -(double)half_span)
+    motor->state.raw_angle = raw_angle;
+    if (!motor->state.angle_initialized)
     {
-      motor->state.wraps += 1;
+      motor->state.wraps = 0;
+      motor->state.previous_raw_angle = raw_angle;
+      motor->state.continuous_angle = (double)raw_angle;
+      motor->state.angle_initialized = true;
     }
-    else if (delta > (double)half_span)
+    else
     {
-      motor->state.wraps -= 1;
+      double span = 2.0 * (double)half_span;
+      double delta =
+          (double)raw_angle - (double)motor->state.previous_raw_angle;
+      if (delta < -(double)half_span)
+      {
+        motor->state.wraps += 1;
+      }
+      else if (delta > (double)half_span)
+      {
+        motor->state.wraps -= 1;
+      }
+      motor->state.continuous_angle =
+          (double)raw_angle + (double)motor->state.wraps * span;
+      motor->state.previous_raw_angle = raw_angle;
     }
-    motor->state.continuous_angle =
-        (double)raw_angle + (double)motor->state.wraps * span;
-    motor->state.previous_raw_angle = raw_angle;
+    motor->state.angle = (float)motor->state.continuous_angle;
   }
-  motor->state.angle = (float)motor->state.continuous_angle;
+  BspExitCritical(primask);
 }
 
 /**
@@ -408,10 +472,12 @@ void DmMotorSetMitTarget(DmMotor *motor, float angle, float omega_ff,
   {
     return;
   }
+  uint32_t primask = BspEnterCritical();
   if (!motor->state.is_enabled || !PeripheralIsEnabled(&motor->guard))
   {
     motor->state.given_omega = 0.0f;
     motor->state.given_torque = 0.0f;
+    BspExitCritical(primask);
     return;
   }
   if (isfinite(angle))
@@ -420,6 +486,7 @@ void DmMotorSetMitTarget(DmMotor *motor, float angle, float omega_ff,
   }
   motor->state.given_omega = isfinite(omega_ff) ? omega_ff : 0.0f;
   motor->state.given_torque = isfinite(torque_ff) ? torque_ff : 0.0f;
+  BspExitCritical(primask);
 }
 
 /**
@@ -434,11 +501,24 @@ void DmMotorPackMit(const DmMotor *motor, uint8_t tx_data[8])
     return;
   }
 
+  uint32_t primask = BspEnterCritical();
+  bool is_enabled =
+      motor->state.is_enabled && PeripheralIsEnabled(&motor->guard);
+  float given_angle = motor->state.given_angle;
   float given_omega = motor->state.given_omega;
   float given_torque = motor->state.given_torque;
   float kp = motor->state.kp;
   float kd = motor->state.kd;
-  if (!motor->state.is_enabled || !PeripheralIsEnabled(&motor->guard))
+  float raw_angle = motor->state.raw_angle;
+  int32_t wraps = motor->state.wraps;
+  bool angle_initialized = motor->state.angle_initialized;
+  float position_max = motor->limits.position_max;
+  float velocity_max = motor->limits.velocity_max;
+  float torque_max = motor->limits.torque_max;
+  int8_t direction = motor->direction;
+  BspExitCritical(primask);
+
+  if (!is_enabled)
   {
     given_omega = 0.0f;
     given_torque = 0.0f;
@@ -447,33 +527,28 @@ void DmMotorPackMit(const DmMotor *motor, uint8_t tx_data[8])
   }
 
   // 将多圈连续给定角度按当前 wraps 折算回电机单窗协议区间 [-position_max, +position_max]
-  float target_angle = motor->state.given_angle;
+  float target_angle = given_angle;
   if (!isfinite(target_angle))
   {
-    target_angle =
-        isfinite(motor->state.raw_angle) ? motor->state.raw_angle : 0.0f;
+    target_angle = isfinite(raw_angle) ? raw_angle : 0.0f;
   }
-  else if (motor->state.angle_initialized && motor->limits.position_max > 0.0f)
+  else if (angle_initialized && position_max > 0.0f)
   {
-    double span = 2.0 * (double)motor->limits.position_max;
-    target_angle =
-        (float)((double)target_angle - (double)motor->state.wraps * span);
+    double span = 2.0 * (double)position_max;
+    target_angle = (float)((double)target_angle - (double)wraps * span);
   }
 
-  float dir = (motor->direction < 0) ? -1.0f : 1.0f;
-  uint16_t position = DmMotorFloatToUint(dir * target_angle,
-                                         -motor->limits.position_max,
-                                         motor->limits.position_max, 16);
+  float dir = (direction < 0) ? -1.0f : 1.0f;
+  uint16_t position =
+      DmMotorFloatToUint(dir * target_angle, -position_max, position_max, 16);
   uint16_t velocity =
-      DmMotorFloatToUint(dir * given_omega, -motor->limits.velocity_max,
-                         motor->limits.velocity_max, 12);
+      DmMotorFloatToUint(dir * given_omega, -velocity_max, velocity_max, 12);
   uint16_t kp_uint =
       DmMotorFloatToUint(kp, kDmMotorKpMin, kDmMotorKpMax, 12);
   uint16_t kd_uint =
       DmMotorFloatToUint(kd, kDmMotorKdMin, kDmMotorKdMax, 12);
   uint16_t torque =
-      DmMotorFloatToUint(dir * given_torque, -motor->limits.torque_max,
-                         motor->limits.torque_max, 12);
+      DmMotorFloatToUint(dir * given_torque, -torque_max, torque_max, 12);
 
   tx_data[0] = (uint8_t)(position >> 8);
   tx_data[1] = (uint8_t)(position & 0xFFU);
@@ -497,19 +572,25 @@ void DmMotorPackPositionVelocity(const DmMotor *motor, uint8_t tx_data[8])
     return;
   }
 
-  float safe_angle =
-      isfinite(motor->state.angle) ? motor->state.angle : 0.0f;
-  float angle = isfinite(motor->state.given_angle) ? motor->state.given_angle
-                                                   : safe_angle;
-  float omega =
-      isfinite(motor->state.given_omega) ? motor->state.given_omega : 0.0f;
-  if (!motor->state.is_enabled || !PeripheralIsEnabled(&motor->guard))
+  uint32_t primask = BspEnterCritical();
+  bool is_enabled =
+      motor->state.is_enabled && PeripheralIsEnabled(&motor->guard);
+  float state_angle = motor->state.angle;
+  float given_angle = motor->state.given_angle;
+  float given_omega = motor->state.given_omega;
+  int8_t direction = motor->direction;
+  BspExitCritical(primask);
+
+  float safe_angle = isfinite(state_angle) ? state_angle : 0.0f;
+  float angle = isfinite(given_angle) ? given_angle : safe_angle;
+  float omega = isfinite(given_omega) ? given_omega : 0.0f;
+  if (!is_enabled)
   {
     angle = safe_angle;
     omega = 0.0f;
   }
 
-  float dir = (motor->direction < 0) ? -1.0f : 1.0f;
+  float dir = (direction < 0) ? -1.0f : 1.0f;
   DmMotorPackFloat(dir * angle, &tx_data[0]);
   DmMotorPackFloat(omega, &tx_data[4]);
 }
@@ -526,11 +607,15 @@ void DmMotorPackVelocity(const DmMotor *motor, uint8_t tx_data[8])
     return;
   }
 
-  float dir = (motor->direction < 0) ? -1.0f : 1.0f;
-  float omega = (!motor->state.is_enabled || !PeripheralIsEnabled(&motor->guard) ||
-                 !isfinite(motor->state.given_omega))
-                    ? 0.0f
-                    : motor->state.given_omega;
+  uint32_t primask = BspEnterCritical();
+  bool is_enabled =
+      motor->state.is_enabled && PeripheralIsEnabled(&motor->guard);
+  float given_omega = motor->state.given_omega;
+  int8_t direction = motor->direction;
+  BspExitCritical(primask);
+
+  float dir = (direction < 0) ? -1.0f : 1.0f;
+  float omega = (!is_enabled || !isfinite(given_omega)) ? 0.0f : given_omega;
   DmMotorPackFloat(dir * omega, &tx_data[0]);
   memset(&tx_data[4], 0, 4);
 }
@@ -547,20 +632,26 @@ void DmMotorPackForcePosition(const DmMotor *motor, uint8_t tx_data[8])
     return;
   }
 
-  float safe_angle =
-      isfinite(motor->state.angle) ? motor->state.angle : 0.0f;
-  float angle = isfinite(motor->state.given_angle) ? motor->state.given_angle
-                                                   : safe_angle;
+  uint32_t primask = BspEnterCritical();
+  bool is_enabled =
+      motor->state.is_enabled && PeripheralIsEnabled(&motor->guard);
+  float state_angle = motor->state.angle;
+  float given_angle = motor->state.given_angle;
   uint16_t velocity_limit = motor->state.velocity_limit;
   uint16_t current_limit = motor->state.current_limit;
-  if (!motor->state.is_enabled || !PeripheralIsEnabled(&motor->guard))
+  int8_t direction = motor->direction;
+  BspExitCritical(primask);
+
+  float safe_angle = isfinite(state_angle) ? state_angle : 0.0f;
+  float angle = isfinite(given_angle) ? given_angle : safe_angle;
+  if (!is_enabled)
   {
     angle = safe_angle;
     velocity_limit = 0U;
     current_limit = 0U;
   }
 
-  float dir = (motor->direction < 0) ? -1.0f : 1.0f;
+  float dir = (direction < 0) ? -1.0f : 1.0f;
   DmMotorPackFloat(dir * angle, &tx_data[0]);
   tx_data[4] = (uint8_t)(velocity_limit & 0xFFU);
   tx_data[5] = (uint8_t)(velocity_limit >> 8);

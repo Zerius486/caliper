@@ -22,6 +22,7 @@ typedef struct
   uint8_t tx_buffer[kUartBufferSize] __attribute__((aligned(32))); // 发送缓冲区
   UART_HandleTypeDef *huart;            // UART句柄
   uint16_t rx_old_pos;                  // 环形接收缓冲区已读取游标
+  volatile uint8_t tx_submitting;       // 发送缓冲占槽标志（缩小关中断窗口）
   UartRxCallback callback;              // 接收回调函数指针
 } UartObject;
 

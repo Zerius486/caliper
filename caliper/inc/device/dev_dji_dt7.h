@@ -1,6 +1,7 @@
 #ifndef DEV_DT7_H
 #define DEV_DT7_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "dev_peripheral.h"
@@ -42,55 +43,76 @@ enum
   kKeyPressedOffsetB = (1U << 15),
 };
 
+// DT7 摇杆与开关数据
+typedef struct
+{
+  int16_t ch0;   // 摇杆通道0（右水平）
+  int16_t ch1;   // 摇杆通道1（右垂直）
+  int16_t ch2;   // 摇杆通道2（左垂直）
+  int16_t ch3;   // 摇杆通道3（左水平）
+  uint8_t sw1;   // 开关1状态
+  uint8_t sw2;   // 开关2状态
+  int16_t wheel; // 拨轮值
+} Dt7Rocker;
+
+// DT7 鼠标数据
+typedef struct
+{
+  int16_t x; // 鼠标X轴移动量
+  int16_t y; // 鼠标Y轴移动量
+  int16_t z; // 鼠标Z轴（滚轮）移动量
+  uint8_t l; // 鼠标左键状态
+  uint8_t r; // 鼠标右键状态
+} Dt7Mouse;
+
+// DT7 键盘按键数据
+typedef struct
+{
+  uint8_t w;     // W键状态
+  uint8_t s;     // S键状态
+  uint8_t a;     // A键状态
+  uint8_t d;     // D键状态
+  uint8_t shift; // Shift键状态
+  uint8_t ctrl;  // Ctrl键状态
+  uint8_t q;     // Q键状态
+  uint8_t e;     // E键状态
+  uint8_t r;     // R键状态
+  uint8_t f;     // F键状态
+  uint8_t g;     // G键状态
+  uint8_t z;     // Z键状态
+  uint8_t x;     // X键状态
+  uint8_t c;     // C键状态
+  uint8_t v;     // V键状态
+  uint8_t b;     // B键状态
+} Dt7Key;
+
 // DT7 遥控器对象结构体
 typedef struct
 {
-  struct
-  {
-    int16_t ch0;   // 摇杆通道0（右水平）
-    int16_t ch1;   // 摇杆通道1（右垂直）
-    int16_t ch2;   // 摇杆通道2（左垂直）
-    int16_t ch3;   // 摇杆通道3（左水平）
-    uint8_t sw1;   // 开关1状态
-    uint8_t sw2;   // 开关2状态
-    int16_t wheel; // 拨轮值
-  } rocker;        // 摇杆及开关数据
-  struct
-  {
-    int16_t x; // 鼠标X轴移动量
-    int16_t y; // 鼠标Y轴移动量
-    int16_t z; // 鼠标Z轴（滚轮）移动量
-    uint8_t l; // 鼠标左键状态
-    uint8_t r; // 鼠标右键状态
-  } mouse;     // 鼠标数据
-  struct
-  {
-    uint8_t w;                        // W键状态
-    uint8_t s;                        // S键状态
-    uint8_t a;                        // A键状态
-    uint8_t d;                        // D键状态
-    uint8_t shift;                    // Shift键状态
-    uint8_t ctrl;                     // Ctrl键状态
-    uint8_t q;                        // Q键状态
-    uint8_t e;                        // E键状态
-    uint8_t r;                        // R键状态
-    uint8_t f;                        // F键状态
-    uint8_t g;                        // G键状态
-    uint8_t z;                        // Z键状态
-    uint8_t x;                        // X键状态
-    uint8_t c;                        // C键状态
-    uint8_t v;                        // V键状态
-    uint8_t b;                        // B键状态
-  } key;                              // 键盘按键数据
+  Dt7Rocker rocker;                   // 摇杆及开关数据
+  Dt7Mouse mouse;                     // 鼠标数据
+  Dt7Key key;                         // 键盘按键数据
   volatile uint32_t frame_count;      // 有效遥控帧计数
   volatile uint32_t last_update_tick; // 最近一次有效帧的系统tick
   PeripheralGuard guard;              // 统一外设生命周期守护对象
 } Dt7Object;
 
+// DT7 遥控器只读原子快照结构体
+typedef struct
+{
+  Dt7Rocker rocker;            // 摇杆及开关数据
+  Dt7Mouse mouse;              // 鼠标数据
+  Dt7Key key;                  // 键盘按键数据
+  uint32_t frame_count;        // 有效遥控帧计数
+  uint32_t last_update_tick;   // 最近一次有效帧的系统tick
+  PeripheralState guard_state; // 外设守护状态
+} Dt7Snapshot;
+
 extern Dt7Object g_dt7_object;
 
 void Dt7Init(void);
 void Dt7RxCallback(uint8_t *rx_buffer, uint16_t length);
+bool Dt7GetSnapshot(Dt7Snapshot *out);
 uint32_t Dt7FrameCount(void);
 uint32_t Dt7LastUpdateTick(void);
 

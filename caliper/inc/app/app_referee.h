@@ -570,4 +570,47 @@ bool RefereePackFrame(RefereeObject *referee, uint16_t cmd_id,
 bool RefereeSend(RefereeObject *referee, uint16_t cmd_id, const uint8_t *data,
                  uint16_t data_length);
 
+// 跨线程/ISR 原子快照读取接口（短临界区拷贝，防高优先级控制任务撕裂读取）
+bool RefereeGetGameState(const RefereeObject *referee, RefereeGameState *out);
+bool RefereeGetGameResult(const RefereeObject *referee, RefereeGameResult *out);
+bool RefereeGetGameRobotHp(const RefereeObject *referee,
+                           RefereeGameRobotHp *out);
+bool RefereeGetEventData(const RefereeObject *referee, RefereeEventData *out);
+bool RefereeGetWarning(const RefereeObject *referee, RefereeWarning *out);
+bool RefereeGetRobotState(const RefereeObject *referee,
+                          RefereeGameRobotState *out);
+bool RefereeGetPowerHeat(const RefereeObject *referee,
+                         RefereePowerHeatData *out);
+bool RefereeGetRobotPosition(const RefereeObject *referee,
+                             RefereeGameRobotPosition *out);
+bool RefereeGetBuff(const RefereeObject *referee, RefereeBuff *out);
+bool RefereeGetRobotHurt(const RefereeObject *referee, RefereeRobotHurt *out);
+bool RefereeGetShootData(const RefereeObject *referee, RefereeShootData *out);
+bool RefereeGetProjectileAllowance(const RefereeObject *referee,
+                                   RefereeProjectileAllowance *out);
+bool RefereeGetRfidStatus(const RefereeObject *referee, RefereeRfidStatus *out);
+bool RefereeGetGroundRobotPosition(const RefereeObject *referee,
+                                   RefereeGroundRobotPosition *out);
+bool RefereeGetSentryInfo(const RefereeObject *referee, RefereeSentryInfo *out);
+#if defined(REFEREE_MODE_RMUC) && (REFEREE_MODE_RMUC != 0)
+bool RefereeGetDartInfo(const RefereeObject *referee, RefereeDartInfo *out);
+bool RefereeGetDartClientCmd(const RefereeObject *referee,
+                             RefereeDartClientCmd *out);
+bool RefereeGetRadarMarkData(const RefereeObject *referee,
+                             RefereeRadarMarkData *out);
+bool RefereeGetRadarInfo(const RefereeObject *referee, RefereeRadarInfo *out);
+#endif
+bool RefereeGetInteractiveData(const RefereeObject *referee,
+                               RefereeInteractiveHeader *header_out,
+                               RefereeInteractiveData *data_out);
+bool RefereeGetMapCommand(const RefereeObject *referee, RefereeMapCommand *out);
+bool RefereeGetMapRobotData(const RefereeObject *referee,
+                            RefereeMapRobotData *out);
+bool RefereeGetMapData(const RefereeObject *referee, RefereeMapData *out);
+bool RefereeGetCustomInfo(const RefereeObject *referee, RefereeCustomInfo *out);
+bool RefereeGetCustomRobotData(const RefereeObject *referee,
+                               RefereeCustomRobotData *out);
+bool RefereeGetCustomRobotCmd(const RefereeObject *referee,
+                              RefereeCustomRobotCmd *out);
+
 #endif // APP_REFEREE_H

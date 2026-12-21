@@ -87,6 +87,11 @@ bool UartSetBaudrate(UART_HandleTypeDef *huart, uint32_t baudrate)
     return true;
   }
 
+  uint8_t index = UartIndex(huart);
+  if (index != 0xFFU)
+  {
+    g_uart_object[index].tx_submitting = 0U;
+  }
   (void)HAL_UART_Abort(huart);
   huart->Init.BaudRate = baudrate;
   return HAL_UART_Init(huart) == HAL_OK;
@@ -162,17 +167,26 @@ bool UartTransmitTry(UART_HandleTypeDef *huart, uint8_t *tx_data,
     return false;
   }
 
+  // 仅在极短临界区内抢占发送槽位，将 memcpy 与 HAL_UART_Transmit_DMA 移出关中断窗口
   uint32_t primask = BspEnterCritical();
-  if (!UartTransmitReady(huart))
+  bool ready = !g_uart_object[index].tx_submitting &&
+               huart->gState == HAL_UART_STATE_READY &&
+               huart->hdmatx != NULL &&
+               huart->hdmatx->State == HAL_DMA_STATE_READY;
+  if (!ready)
   {
     BspExitCritical(primask);
     return false;
   }
+  g_uart_object[index].tx_submitting = 1U;
+  BspExitCritical(primask);
 
   memcpy(g_uart_object[index].tx_buffer, tx_data, tx_length);
+  __DMB();
   HAL_StatusTypeDef status =
       HAL_UART_Transmit_DMA(huart, g_uart_object[index].tx_buffer, tx_length);
-  BspExitCritical(primask);
+  __DMB();
+  g_uart_object[index].tx_submitting = 0U;
   return status == HAL_OK;
 }
 
@@ -188,7 +202,8 @@ bool UartTransmitReady(UART_HandleTypeDef *huart)
   {
     return false;
   }
-  return UartFindOrAllocIndex(huart) != 0xFFU;
+  uint8_t index = UartFindOrAllocIndex(huart);
+  return index != 0xFFU && !g_uart_object[index].tx_submitting;
 }
 
 /**

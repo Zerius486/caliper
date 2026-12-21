@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
 enum
@@ -32,6 +33,7 @@ static void Dt7GuardOfflineHook(void *device_ptr)
     return;
   }
   // 离线失联保护：摇杆归中、开关置下位安全态、鼠标键盘清零
+  uint32_t primask = BspEnterCritical();
   dt7->rocker.ch0 = 0;
   dt7->rocker.ch1 = 0;
   dt7->rocker.ch2 = 0;
@@ -45,6 +47,7 @@ static void Dt7GuardOfflineHook(void *device_ptr)
   dt7->mouse.l = 0;
   dt7->mouse.r = 0;
   memset(&dt7->key, 0, sizeof(dt7->key));
+  BspExitCritical(primask);
 }
 
 void Dt7Init(void)
@@ -102,47 +105,74 @@ void Dt7RxCallback(uint8_t *rx_buffer, uint16_t length)
     return;
   }
 
-  g_dt7_object.rocker.ch0 = (int16_t)raw_ch0 - (int16_t)kRcChValueOffset;
-  g_dt7_object.rocker.ch1 = (int16_t)raw_ch1 - (int16_t)kRcChValueOffset;
-  g_dt7_object.rocker.ch2 = (int16_t)raw_ch2 - (int16_t)kRcChValueOffset;
-  g_dt7_object.rocker.ch3 = (int16_t)raw_ch3 - (int16_t)kRcChValueOffset;
-  g_dt7_object.rocker.sw1 = sw1;
-  g_dt7_object.rocker.sw2 = sw2;
+  Dt7Rocker rocker = {0};
+  rocker.ch0 = (int16_t)raw_ch0 - (int16_t)kRcChValueOffset;
+  rocker.ch1 = (int16_t)raw_ch1 - (int16_t)kRcChValueOffset;
+  rocker.ch2 = (int16_t)raw_ch2 - (int16_t)kRcChValueOffset;
+  rocker.ch3 = (int16_t)raw_ch3 - (int16_t)kRcChValueOffset;
+  rocker.sw1 = sw1;
+  rocker.sw2 = sw2;
+  rocker.wheel =
+      (raw_wheel == 0U) ? 0 : ((int16_t)raw_wheel - (int16_t)kRcChValueOffset);
 
-  g_dt7_object.mouse.x =
-      (int16_t)((uint16_t)rx_buffer[6] | ((uint16_t)rx_buffer[7] << 8));
-  g_dt7_object.mouse.y =
-      (int16_t)((uint16_t)rx_buffer[8] | ((uint16_t)rx_buffer[9] << 8));
-  g_dt7_object.mouse.z =
-      (int16_t)((uint16_t)rx_buffer[10] | ((uint16_t)rx_buffer[11] << 8));
-  g_dt7_object.mouse.l = rx_buffer[12];
-  g_dt7_object.mouse.r = rx_buffer[13];
+  Dt7Mouse mouse = {0};
+  mouse.x = (int16_t)((uint16_t)rx_buffer[6] | ((uint16_t)rx_buffer[7] << 8));
+  mouse.y = (int16_t)((uint16_t)rx_buffer[8] | ((uint16_t)rx_buffer[9] << 8));
+  mouse.z = (int16_t)((uint16_t)rx_buffer[10] | ((uint16_t)rx_buffer[11] << 8));
+  mouse.l = rx_buffer[12];
+  mouse.r = rx_buffer[13];
 
-  uint16_t key = (uint16_t)rx_buffer[14] | ((uint16_t)rx_buffer[15] << 8);
-  g_dt7_object.key.w = (uint8_t)((key & kKeyPressedOffsetW) != 0U);
-  g_dt7_object.key.s = (uint8_t)((key & kKeyPressedOffsetS) != 0U);
-  g_dt7_object.key.a = (uint8_t)((key & kKeyPressedOffsetA) != 0U);
-  g_dt7_object.key.d = (uint8_t)((key & kKeyPressedOffsetD) != 0U);
-  g_dt7_object.key.shift = (uint8_t)((key & kKeyPressedOffsetShift) != 0U);
-  g_dt7_object.key.ctrl = (uint8_t)((key & kKeyPressedOffsetCtrl) != 0U);
-  g_dt7_object.key.q = (uint8_t)((key & kKeyPressedOffsetQ) != 0U);
-  g_dt7_object.key.e = (uint8_t)((key & kKeyPressedOffsetE) != 0U);
-  g_dt7_object.key.r = (uint8_t)((key & kKeyPressedOffsetR) != 0U);
-  g_dt7_object.key.f = (uint8_t)((key & kKeyPressedOffsetF) != 0U);
-  g_dt7_object.key.g = (uint8_t)((key & kKeyPressedOffsetG) != 0U);
-  g_dt7_object.key.z = (uint8_t)((key & kKeyPressedOffsetZ) != 0U);
-  g_dt7_object.key.x = (uint8_t)((key & kKeyPressedOffsetX) != 0U);
-  g_dt7_object.key.c = (uint8_t)((key & kKeyPressedOffsetC) != 0U);
-  g_dt7_object.key.v = (uint8_t)((key & kKeyPressedOffsetV) != 0U);
-  g_dt7_object.key.b = (uint8_t)((key & kKeyPressedOffsetB) != 0U);
+  uint16_t key_bits =
+      (uint16_t)rx_buffer[14] | ((uint16_t)rx_buffer[15] << 8);
+  Dt7Key key = {0};
+  key.w = (uint8_t)((key_bits & kKeyPressedOffsetW) != 0U);
+  key.s = (uint8_t)((key_bits & kKeyPressedOffsetS) != 0U);
+  key.a = (uint8_t)((key_bits & kKeyPressedOffsetA) != 0U);
+  key.d = (uint8_t)((key_bits & kKeyPressedOffsetD) != 0U);
+  key.shift = (uint8_t)((key_bits & kKeyPressedOffsetShift) != 0U);
+  key.ctrl = (uint8_t)((key_bits & kKeyPressedOffsetCtrl) != 0U);
+  key.q = (uint8_t)((key_bits & kKeyPressedOffsetQ) != 0U);
+  key.e = (uint8_t)((key_bits & kKeyPressedOffsetE) != 0U);
+  key.r = (uint8_t)((key_bits & kKeyPressedOffsetR) != 0U);
+  key.f = (uint8_t)((key_bits & kKeyPressedOffsetF) != 0U);
+  key.g = (uint8_t)((key_bits & kKeyPressedOffsetG) != 0U);
+  key.z = (uint8_t)((key_bits & kKeyPressedOffsetZ) != 0U);
+  key.x = (uint8_t)((key_bits & kKeyPressedOffsetX) != 0U);
+  key.c = (uint8_t)((key_bits & kKeyPressedOffsetC) != 0U);
+  key.v = (uint8_t)((key_bits & kKeyPressedOffsetV) != 0U);
+  key.b = (uint8_t)((key_bits & kKeyPressedOffsetB) != 0U);
 
-  g_dt7_object.rocker.wheel =
-      (raw_wheel == 0U) ? 0
-                        : ((int16_t)raw_wheel - (int16_t)kRcChValueOffset);
   uint32_t now_tick = HAL_GetTick();
+  uint32_t primask = BspEnterCritical();
+  g_dt7_object.rocker = rocker;
+  g_dt7_object.mouse = mouse;
+  g_dt7_object.key = key;
   g_dt7_object.last_update_tick = now_tick;
   g_dt7_object.frame_count++;
+  BspExitCritical(primask);
   PeripheralGuardFeed(&g_dt7_object.guard, now_tick);
+}
+
+/**
+ * @brief 获取DT7遥控器状态的原子快照（线程/ISR安全）
+ * @param out 输出快照指针
+ * @return true 读取成功; false 参数为空
+ */
+bool Dt7GetSnapshot(Dt7Snapshot *out)
+{
+  if (out == NULL)
+  {
+    return false;
+  }
+  uint32_t primask = BspEnterCritical();
+  out->rocker = g_dt7_object.rocker;
+  out->mouse = g_dt7_object.mouse;
+  out->key = g_dt7_object.key;
+  out->frame_count = g_dt7_object.frame_count;
+  out->last_update_tick = g_dt7_object.last_update_tick;
+  out->guard_state = g_dt7_object.guard.state;
+  BspExitCritical(primask);
+  return true;
 }
 
 uint32_t Dt7FrameCount(void)

@@ -44,10 +44,27 @@ typedef struct
   PeripheralGuard guard; // 统一外设生命周期守护对象
 } LkMotor;
 
+// LK电机只读原子快照结构体
+typedef struct
+{
+  uint16_t encoder;            // 当前编码器值
+  int32_t total_round;         // 累计圈数
+  float angle;                 // 单圈角度（rad）
+  float total_angle;           // 累计角度（rad）
+  float omega;                 // 当前角速度（rad/s）
+  int16_t current_units;       // 当前电流单位值
+  float torque;                // 估计力矩（Nm）
+  uint8_t temperature;         // 电机温度（℃）
+  bool is_encoder_initialized; // 编码器初始化标志
+  bool is_enabled;             // 电机使能标志
+  PeripheralState guard_state; // 外设守护状态
+} LkMotorSnapshot;
+
 // API函数声明
 uint32_t LkMotorFeedbackId(const LkMotor *motor);
 void LkMotorInit(LkMotor *motor, uint8_t id);
 void LkMotorSetDirection(LkMotor *motor, int8_t direction);
+bool LkMotorGetSnapshot(const LkMotor *motor, LkMotorSnapshot *out);
 void LkMotorUpdate(LkMotor *motor, const uint8_t rx_data[8]);
 void LkMotorSetCurrentUnits(LkMotor *motor, int16_t current_units);
 void LkMotorEnable(LkMotor *motor);

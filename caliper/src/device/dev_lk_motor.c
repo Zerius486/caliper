@@ -1,6 +1,8 @@
 #include "dev_lk_motor.h"
 
 #include <string.h>
+
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
 static bool LkMotorGuardEnableHook(void *device_ptr)
@@ -10,7 +12,9 @@ static bool LkMotorGuardEnableHook(void *device_ptr)
   {
     return false;
   }
+  uint32_t primask = BspEnterCritical();
   motor->state.is_enabled = true;
+  BspExitCritical(primask);
   return true;
 }
 
@@ -21,8 +25,10 @@ static void LkMotorGuardDisableHook(void *device_ptr)
   {
     return;
   }
+  uint32_t primask = BspEnterCritical();
   motor->state.is_enabled = false;
   motor->state.given_current_units = 0;
+  BspExitCritical(primask);
 }
 
 static void LkMotorGuardResyncHook(void *device_ptr)
@@ -33,10 +39,12 @@ static void LkMotorGuardResyncHook(void *device_ptr)
     return;
   }
   // 离线恢复防暴冲：重置多圈累计初始化标志与圈数计数
+  uint32_t primask = BspEnterCritical();
   motor->state.is_encoder_initialized = false;
   motor->state.total_round = 0;
   motor->state.is_enabled = false;
   motor->state.given_current_units = 0;
+  BspExitCritical(primask);
 }
 
 /**
@@ -115,12 +123,42 @@ void LkMotorSetDirection(LkMotor *motor, int8_t direction)
     return;
   }
   int8_t normalized = (direction < 0) ? -1 : 1;
+  uint32_t primask = BspEnterCritical();
   if (motor->direction != normalized)
   {
     motor->direction = normalized;
     motor->state.is_encoder_initialized = false;
     motor->state.total_round = 0;
   }
+  BspExitCritical(primask);
+}
+
+/**
+ * @brief 获取LK电机反馈状态的原子快照（线程/ISR安全）
+ * @param motor LK电机对象指针
+ * @param out 输出快照指针
+ * @return true 读取成功; false 参数为空
+ */
+bool LkMotorGetSnapshot(const LkMotor *motor, LkMotorSnapshot *out)
+{
+  if (motor == NULL || out == NULL)
+  {
+    return false;
+  }
+  uint32_t primask = BspEnterCritical();
+  out->encoder = motor->state.encoder;
+  out->total_round = motor->state.total_round;
+  out->angle = motor->state.angle;
+  out->total_angle = motor->state.total_angle;
+  out->omega = motor->state.omega;
+  out->current_units = motor->state.current_units;
+  out->torque = motor->state.torque;
+  out->temperature = motor->state.temperature;
+  out->is_encoder_initialized = motor->state.is_encoder_initialized;
+  out->is_enabled = motor->state.is_enabled;
+  out->guard_state = motor->guard.state;
+  BspExitCritical(primask);
+  return true;
 }
 
 /**
@@ -144,25 +182,32 @@ void LkMotorUpdate(LkMotor *motor, const uint8_t rx_data[8])
     return;
   }
 
-  int8_t dir = (motor->direction < 0) ? -1 : 1;
-  float dir_f = (float)dir;
   uint16_t raw_encoder =
       (uint16_t)(((uint16_t)rx_data[7] << 8) | (uint16_t)rx_data[6]);
+  int16_t speed_dps =
+      (int16_t)(((uint16_t)rx_data[5] << 8) | (uint16_t)rx_data[4]);
+  int16_t raw_current_units =
+      (int16_t)(((uint16_t)rx_data[3] << 8) | (uint16_t)rx_data[2]);
+  uint8_t temp = rx_data[1];
+
+  uint32_t primask = BspEnterCritical();
+  int8_t dir = (motor->direction < 0) ? -1 : 1;
+  float dir_f = (float)dir;
+  uint16_t encoder =
+      (dir < 0) ? (uint16_t)(65536U - (uint32_t)raw_encoder) : raw_encoder;
 
   motor->state.last_encoder = motor->state.encoder;
-  motor->state.encoder =
-      (dir < 0) ? (uint16_t)(65536U - (uint32_t)raw_encoder) : raw_encoder;
+  motor->state.encoder = encoder;
 
   // 通过编码器跨半圈阈值判断溢出方向，得到连续累计角度。
   if (!motor->state.is_encoder_initialized)
   {
-    motor->state.last_encoder = motor->state.encoder;
+    motor->state.last_encoder = encoder;
     motor->state.is_encoder_initialized = true;
   }
   else
   {
-    int32_t delta =
-        (int32_t)motor->state.encoder - (int32_t)motor->state.last_encoder;
+    int32_t delta = (int32_t)encoder - (int32_t)motor->state.last_encoder;
     if (delta > 32768)
     {
       motor->state.total_round--;
@@ -171,25 +216,22 @@ void LkMotorUpdate(LkMotor *motor, const uint8_t rx_data[8])
     {
       motor->state.total_round++;
     }
-    motor->state.last_encoder = motor->state.encoder;
+    motor->state.last_encoder = encoder;
   }
 
-  int16_t speed_dps =
-      (int16_t)(((uint16_t)rx_data[5] << 8) | (uint16_t)rx_data[4]);
-  int16_t raw_current_units =
-      (int16_t)(((uint16_t)rx_data[3] << 8) | (uint16_t)rx_data[2]);
-  motor->state.current_units =
+  int16_t current_units =
       (int16_t)((int32_t)dir * (int32_t)LkMotorClampCurrent(raw_current_units));
-  motor->state.temperature = rx_data[1];
-  motor->state.angle = (float)motor->state.encoder * kLkMotorEncoderToDegree *
-                       kLkMotorDegreeToRadian;
+  motor->state.current_units = current_units;
+  motor->state.temperature = temp;
+  motor->state.angle =
+      (float)encoder * kLkMotorEncoderToDegree * kLkMotorDegreeToRadian;
   motor->state.total_angle =
       ((float)motor->state.total_round * 360.0f +
-       (float)motor->state.encoder * kLkMotorEncoderToDegree) *
+       (float)encoder * kLkMotorEncoderToDegree) *
       kLkMotorDegreeToRadian;
   motor->state.omega = dir_f * (float)speed_dps * kLkMotorDegreeToRadian;
-  motor->state.torque =
-      (float)motor->state.current_units * kLkMotorCurrentToTorque;
+  motor->state.torque = (float)current_units * kLkMotorCurrentToTorque;
+  BspExitCritical(primask);
 }
 
 /**
