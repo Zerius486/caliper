@@ -18,7 +18,7 @@ jobs:
       matrix:
         preset: [Debug, Release]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install build tools
         run: |
@@ -26,12 +26,12 @@ jobs:
           sudo apt-get install -y cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
 
       - name: Set up uv and stm32cube_cli
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Install stm32cube_cli
-        run: uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v0.2.0
+        run: uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v0.3.1
 
       - name: Generate BSP and build
         run: |
@@ -46,7 +46,7 @@ jobs:
           cmake --build build/Release-RMUC --parallel 2
 
       - name: Upload firmware
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: firmware-${{ matrix.preset }}
           path: |
@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Run full host white-box test suite (RMUL & RMUC)
         run: ./tests/host/run_all_tests.sh
