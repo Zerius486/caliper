@@ -239,30 +239,30 @@ irq = false
 tx = "PD1"
 rx = "PD0"
 baud = 1000000
-prescaler = 3
-seg1 = 29
-seg2 = 10
-sjw = 10
+prescaler = 2
+seg1 = 31
+seg2 = 8
+sjw = 8
 irq = true
 
 [peripherals.can.FDCAN2]
 tx = "PB6"
 rx = "PB5"
 baud = 1000000
-prescaler = 3
-seg1 = 29
-seg2 = 10
-sjw = 10
+prescaler = 2
+seg1 = 31
+seg2 = 8
+sjw = 8
 irq = true
 
 [peripherals.can.FDCAN3]
 tx = "PD13"
 rx = "PD12"
 baud = 1000000
-prescaler = 3
-seg1 = 29
-seg2 = 10
-sjw = 10
+prescaler = 2
+seg1 = 31
+seg2 = 8
+sjw = 8
 irq = true
 
 [build]
