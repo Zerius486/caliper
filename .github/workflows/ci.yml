@@ -31,10 +31,11 @@ jobs:
           enable-cache: false
 
       - name: Install stm32cube_cli
-        run: uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v0.3.1
+        run: uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v0.4.1
 
       - name: Generate BSP and build
         run: |
+          stm32 check
           stm32 gen
           stm32 build --preset ${{ matrix.preset }}
           stm32 size --preset ${{ matrix.preset }} --top 10
