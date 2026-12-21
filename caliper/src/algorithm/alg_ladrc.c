@@ -122,6 +122,7 @@ void LadrcReset(LadrcObject *ladrc)
   ladrc->z2 = 0.0f;
   ladrc->z3 = 0.0f;
   ladrc->u_prev = 0.0f;
+  ladrc->ff_dist_prev = 0.0f;
   ladrc->reference = 0.0f;
   ladrc->feedback = 0.0f;
   ladrc->output = 0.0f;
@@ -224,11 +225,11 @@ float LadrcCalculate(LadrcObject *ladrc, float reference, float feedback)
 }
 
 /**
- * @brief 执行一步 ZOH 离散 LADRC 更新（支持参考速度前馈与控制输出前馈）
+ * @brief 执行一步 ZOH 离散 LADRC 更新（兼容旧接口：ff_output 视为扰动抵消前馈）
  * @param ladrc LADRC 对象指针
  * @param reference 目标值（速度或位置）
  * @param ref_velocity 2阶位置环参考速度前馈（rad/s，1阶时忽略）
- * @param ff_output 外部电流/力矩前馈（A 或 Nm）
+ * @param ff_output 外部扰动抵消前馈（重力/摩擦等，A 或 Nm）
  * @param feedback 实测反馈值
  * @return 限幅后的控制输出
  */
@@ -240,8 +241,30 @@ float LadrcCalculateWithFeedforward(LadrcObject *ladrc, float reference,
   {
     return 0.0f;
   }
+  float ref_dot = (ladrc->order == kLadrcOrder2nd) ? ref_velocity : 0.0f;
+  return LadrcCalculateFull(ladrc, reference, ref_dot, 0.0f, ff_output,
+                            feedback);
+}
+
+/**
+ * @brief 执行一步 ZOH 离散 LADRC 更新（区分参考加速度前馈与扰动抵消前馈）
+ * @param ladrc LADRC 对象指针
+ * @param reference 目标值（1阶为速度，2阶为位置）
+ * @param ref_dot 参考一阶导（1阶为参考加速度 r_dot 并入 u0，2阶为参考速度 r_dot）
+ * @param ref_ddot 参考二阶导（2阶为参考加速度 r_ddot 并入 u0，1阶时忽略）
+ * @param ff_disturbance 扰动抵消前馈（重力/摩擦等，从 LESO 输入 u_prev 剔除）
+ * @param feedback 实测反馈值
+ * @return 限幅后的控制输出
+ */
+float LadrcCalculateFull(LadrcObject *ladrc, float reference, float ref_dot,
+                         float ref_ddot, float ff_disturbance, float feedback)
+{
+  if (ladrc == NULL)
+  {
+    return 0.0f;
+  }
   if (!ladrc->is_enabled || !isfinite(reference) || !isfinite(feedback) ||
-      !isfinite(ref_velocity) || !isfinite(ff_output) ||
+      !isfinite(ref_dot) || !isfinite(ref_ddot) || !isfinite(ff_disturbance) ||
       ladrc->sampling_time <= 0.0f || ladrc->b0 <= 0.0f)
   {
     ladrc->output = 0.0f;
@@ -258,6 +281,7 @@ float LadrcCalculateWithFeedforward(LadrcObject *ladrc, float reference,
     ladrc->z2 = 0.0f;
     ladrc->z3 = 0.0f;
     ladrc->u_prev = 0.0f;
+    ladrc->ff_dist_prev = 0.0f;
     ladrc->has_sample = true;
   }
   else if (ladrc->order == kLadrcOrder1st)
@@ -271,8 +295,7 @@ float LadrcCalculateWithFeedforward(LadrcObject *ladrc, float reference,
   else
   {
     float accel_prev = ladrc->z3 + ladrc->b0 * ladrc->u_prev;
-    float z1_pred =
-        ladrc->z1 + h * ladrc->z2 + 0.5f * h * h * accel_prev;
+    float z1_pred = ladrc->z1 + h * ladrc->z2 + 0.5f * h * h * accel_prev;
     float z2_pred = ladrc->z2 + h * accel_prev;
     float z3_pred = ladrc->z3;
     float err = feedback - z1_pred;
@@ -285,27 +308,29 @@ float LadrcCalculateWithFeedforward(LadrcObject *ladrc, float reference,
   float dist = 0.0f;
   if (ladrc->order == kLadrcOrder1st)
   {
-    u0 = ladrc->kp * (reference - ladrc->z1);
+    u0 = ladrc->kp * (reference - ladrc->z1) + ref_dot;
     dist = ladrc->z2;
   }
   else
   {
     u0 = ladrc->kp * (reference - ladrc->z1) +
-         ladrc->kd * (ref_velocity - ladrc->z2);
+         ladrc->kd * (ref_dot - ladrc->z2) + ref_ddot;
     dist = ladrc->z3;
   }
 
-  float u_raw = (u0 - dist) * ladrc->inv_b0 + ff_output;
+  float u_raw = (u0 - dist) * ladrc->inv_b0 + ff_disturbance;
   float output = MathClamp(u_raw, -ladrc->output_max, ladrc->output_max);
   ladrc->output = output;
-  ladrc->u_prev = output - ff_output;
+  ladrc->ff_dist_prev = ff_disturbance;
+  // 仅剔除扰动抵消前馈；参考加速度前馈分量 (ref_ddot / b0) 须留在 u_prev 中供 LESO 建模
+  ladrc->u_prev = output - ff_disturbance;
   return output;
 }
 
 /**
  * @brief 外部限幅/功率分配后同步实际执行控制量，防止 LESO 扰动估计饱和
  * @param ladrc LADRC 对象指针
- * @param executed_output 实际执行量（不含外部前馈的反馈控制分量）
+ * @param executed_output 实际执行量（不含扰动抵消前馈的反馈+参考加速度分量）
  */
 void LadrcTrackOutput(LadrcObject *ladrc, float executed_output)
 {
@@ -314,4 +339,18 @@ void LadrcTrackOutput(LadrcObject *ladrc, float executed_output)
     return;
   }
   ladrc->u_prev = executed_output;
+}
+
+/**
+ * @brief 按总执行输出同步 LESO 输入，内部自动扣除上一拍扰动抵消前馈
+ * @param ladrc LADRC 对象指针
+ * @param executed_total_output 外部限幅/功率分配后的总输出（A 或 Nm）
+ */
+void LadrcTrackTotalOutput(LadrcObject *ladrc, float executed_total_output)
+{
+  if (ladrc == NULL || !ladrc->is_enabled || !isfinite(executed_total_output))
+  {
+    return;
+  }
+  ladrc->u_prev = executed_total_output - ladrc->ff_dist_prev;
 }

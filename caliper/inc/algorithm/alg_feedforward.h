@@ -32,7 +32,9 @@ typedef struct
 typedef struct
 {
   float omega_ff;  // 速度环前馈输入（rad/s，叠加到位置环输出或 MIT given_omega）
-  float output_ff; // 电流/力矩前馈输出（A 或 Nm，叠加到速度环输出或 MIT given_torque）
+  float accel_ff;  // 惯量加速度前馈分项（A 或 Nm，供 LADRC 区分动力学前馈）
+  float dist_ff;   // 扰动抵消前馈分项（粘滞+库仑+重力，A 或 Nm）
+  float output_ff; // 电流/力矩总前馈输出（A 或 Nm，限幅后的 accel_ff + dist_ff）
 } GimbalFeedforwardOutput;
 
 // 云台双级前馈对象结构体（纯 C11、调用方分配、无全局状态）

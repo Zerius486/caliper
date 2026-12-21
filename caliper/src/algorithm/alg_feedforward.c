@@ -88,6 +88,8 @@ void GimbalFeedforwardReset(GimbalFeedforward *ff)
   ff->omega_filtered = 0.0f;
   ff->accel_filtered = 0.0f;
   ff->last_output.omega_ff = 0.0f;
+  ff->last_output.accel_ff = 0.0f;
+  ff->last_output.dist_ff = 0.0f;
   ff->last_output.output_ff = 0.0f;
 }
 
@@ -132,6 +134,12 @@ bool GimbalFeedforwardLoadSysidModel(GimbalFeedforward *ff,
   ff->config.ka_acc = fmaxf(model->inertia, 0.0f) * scale;
   ff->config.kv_viscous = fmaxf(model->viscous, 0.0f) * scale;
   ff->config.kc_coulomb = fmaxf(model->friction, 0.0f) * scale;
+  if (isfinite(model->gravity_amplitude) && model->gravity_amplitude > 0.0f &&
+      isfinite(model->gravity_zero_angle))
+  {
+    ff->config.kg_gravity = model->gravity_amplitude * scale;
+    ff->config.gravity_zero_angle = model->gravity_zero_angle;
+  }
   return true;
 }
 
@@ -150,7 +158,7 @@ GimbalFeedforwardOutput GimbalFeedforwardCalculate(GimbalFeedforward *ff,
                                                    float current_angle,
                                                    float dt)
 {
-  GimbalFeedforwardOutput out = {0.0f, 0.0f};
+  GimbalFeedforwardOutput out = {0.0f, 0.0f, 0.0f, 0.0f};
   if (ff == NULL || !ff->config.enabled)
   {
     return out;
@@ -180,7 +188,8 @@ GimbalFeedforwardOutput GimbalFeedforwardCalculate(GimbalFeedforward *ff,
         ff->config.kv_vel * ff->omega_filtered, ff->config.omega_ff_limit);
   }
 
-  float total_output_ff = 0.0f;
+  float accel_ff = 0.0f;
+  float dist_ff = 0.0f;
   if (ff->config.enable_dynamic_ff)
   {
     float smooth = (ff->config.coulomb_smooth_omega > 0.0f)
@@ -188,20 +197,22 @@ GimbalFeedforwardOutput GimbalFeedforwardCalculate(GimbalFeedforward *ff,
                        : kFeedforwardDefaultCoulombSmoothOmega;
     float coulomb_term =
         ff->config.kc_coulomb * tanhf(ff->omega_filtered / smooth);
-    total_output_ff += ff->config.ka_acc * ff->accel_filtered +
-                       ff->config.kv_viscous * ff->omega_filtered +
-                       coulomb_term;
+    accel_ff = ff->config.ka_acc * ff->accel_filtered;
+    dist_ff += ff->config.kv_viscous * ff->omega_filtered + coulomb_term;
   }
 
   if (ff->config.enable_gravity_ff && isfinite(current_angle))
   {
-    total_output_ff +=
-        ff->config.kg_gravity *
-        cosf(current_angle + ff->config.gravity_zero_angle);
+    dist_ff += ff->config.kg_gravity *
+               cosf(current_angle + ff->config.gravity_zero_angle);
   }
 
-  out.output_ff =
-      FeedforwardSymmetricClamp(total_output_ff, ff->config.output_ff_limit);
+  out.accel_ff =
+      FeedforwardSymmetricClamp(accel_ff, ff->config.output_ff_limit);
+  out.dist_ff =
+      FeedforwardSymmetricClamp(dist_ff, ff->config.output_ff_limit);
+  out.output_ff = FeedforwardSymmetricClamp(accel_ff + dist_ff,
+                                            ff->config.output_ff_limit);
   ff->last_output = out;
   return out;
 }

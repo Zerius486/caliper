@@ -70,6 +70,9 @@ void ImuEkfSetEuler(ImuEkfObject *ekf, float roll, float pitch, float yaw);
 AlgMatrixStatus ImuEkfStep(ImuEkfObject *ekf,
                            const float gyro[kEkfImuInputSize],
                            const float accel[kEkfImuMeasSize]);
+AlgMatrixStatus ImuEkfUpdateZupt(ImuEkfObject *ekf,
+                                 const float gyro[kEkfImuInputSize],
+                                 float r_zupt);
 void ImuEkfGetEuler(const ImuEkfObject *ekf, float *roll, float *pitch,
                     float *yaw);
 void ImuEkfGetGyroBias(const ImuEkfObject *ekf, float bias[kEkfImuInputSize]);

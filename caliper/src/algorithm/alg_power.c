@@ -333,6 +333,43 @@ static float PowerSolveMotorCurrentForBudget(const PowerMotorModel *model,
   return MathClamp(max_i, desired_current, 0.0f);
 }
 
+static float PowerEvalScaledTotal(const float a[POWER_MAX_MOTORS],
+                                    const float b[POWER_MAX_MOTORS],
+                                    const float p_passive[POWER_MAX_MOTORS],
+                                    uint8_t count, float scale)
+{
+  float total = 0.0f;
+  for (uint8_t i = 0U; i < count; ++i)
+  {
+    float p = (a[i] * scale + b[i]) * scale + p_passive[i];
+    if (p > 0.0f)
+    {
+      total += p;
+    }
+  }
+  return total;
+}
+
+static float PowerBisectScale(const float a[POWER_MAX_MOTORS],
+                              const float b[POWER_MAX_MOTORS],
+                              const float p_passive[POWER_MAX_MOTORS],
+                              uint8_t count, float budget, float lo, float hi)
+{
+  for (uint8_t iter = 0U; iter < 24U; ++iter)
+  {
+    float mid = 0.5f * (lo + hi);
+    if (PowerEvalScaledTotal(a, b, p_passive, count, mid) <= budget)
+    {
+      lo = mid;
+    }
+    else
+    {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 /**
  * @brief 按功率预算执行解析等比例缩放或 KKT 闭式加权分配
  * @param models 电机功率模型数组
@@ -499,67 +536,111 @@ float PowerAllocate(const PowerMotorModel *models, const float *desired_currents
     return PowerEstimateTotal(models, allocated_currents, omegas, count);
   }
 
-  // 解析等比例缩减：仅缩放正做功驱动轮，防止制动/再生发电项在负功率区反向补贴导致总功率越界
-  float fixed_p = 0.0f;
-  float a = 0.0f;
-  float b = 0.0f;
-  float passive_scalable_sum = 0.0f;
-  bool scalable[POWER_MAX_MOTORS];
+  // 等比例缩减：纯驱动走 O(1) 解析二次求根；驱动+制动混象限利用截断总功率凸性统一缩放，严格保合外力方向
+  bool any_braking = false;
   for (uint8_t i = 0U; i < count; ++i)
   {
-    scalable[i] = (!is_braking[i] && motor_p[i] > p_passive[i] + 1.0e-5f);
-    if (scalable[i])
+    if (is_braking[i])
     {
-      a += models[i].copper_loss * desired_currents[i] * desired_currents[i];
-      b += models[i].torque_constant * omegas[i] * desired_currents[i];
-      passive_scalable_sum +=
-          models[i].iron_loss * omegas[i] * omegas[i] + models[i].idle_loss;
-    }
-    else
-    {
-      fixed_p += motor_p[i];
-    }
-  }
-  float scale = PowerSolveScaleQuadratic(
-      a, b, fixed_p + passive_scalable_sum - budget);
-  for (uint8_t i = 0U; i < count; ++i)
-  {
-    if (scalable[i])
-    {
-      allocated_currents[i] = desired_currents[i] * scale;
+      any_braking = true;
+      break;
     }
   }
 
-  float after_p = PowerEstimateTotal(models, allocated_currents, omegas, count);
-  if (after_p > budget + 1.0e-3f)
+  if (!any_braking)
   {
-    // 若重度反接制动电机超出最优再生点导致残余超标，再对其按余量削减
-    float reducible_brake_sum = 0.0f;
+    float fixed_p = 0.0f;
+    float a = 0.0f;
+    float b = 0.0f;
+    float passive_scalable_sum = 0.0f;
+    bool scalable[POWER_MAX_MOTORS];
     for (uint8_t i = 0U; i < count; ++i)
     {
-      if (is_braking[i] && motor_p[i] > p_min[i] + 1.0e-5f)
+      scalable[i] = (motor_p[i] > p_passive[i] + 1.0e-5f);
+      if (scalable[i])
       {
-        reducible_brake_sum += (motor_p[i] - p_min[i]);
+        a += models[i].copper_loss * desired_currents[i] * desired_currents[i];
+        b += models[i].torque_constant * omegas[i] * desired_currents[i];
+        passive_scalable_sum += p_passive[i];
+      }
+      else
+      {
+        fixed_p += motor_p[i];
       }
     }
-    if (reducible_brake_sum > 1.0e-6f)
+    float scale = PowerSolveScaleQuadratic(
+        a, b, fixed_p + passive_scalable_sum - budget);
+    for (uint8_t i = 0U; i < count; ++i)
     {
-      float excess = after_p - budget;
-      float cut_ratio = MathClamp(excess / reducible_brake_sum, 0.0f, 1.0f);
-      for (uint8_t i = 0U; i < count; ++i)
+      if (scalable[i])
       {
-        if (is_braking[i] && motor_p[i] > p_min[i] + 1.0e-5f)
-        {
-          float target_p =
-              motor_p[i] - cut_ratio * (motor_p[i] - p_min[i]);
-          allocated_currents[i] = PowerSolveMotorCurrentForBudget(
-              &models[i], desired_currents[i], omegas[i], target_p);
-        }
+        allocated_currents[i] = desired_currents[i] * scale;
       }
-      after_p = PowerEstimateTotal(models, allocated_currents, omegas, count);
+    }
+    return PowerEstimateTotal(models, allocated_currents, omegas, count);
+  }
+
+  float a_arr[POWER_MAX_MOTORS];
+  float b_arr[POWER_MAX_MOTORS];
+  for (uint8_t i = 0U; i < count; ++i)
+  {
+    a_arr[i] = models[i].copper_loss * desired_currents[i] * desired_currents[i];
+    b_arr[i] = models[i].torque_constant * omegas[i] * desired_currents[i];
+  }
+
+  float scale = 0.0f;
+  float p0 = PowerEvalScaledTotal(a_arr, b_arr, p_passive, count, 0.0f);
+  if (p0 <= budget)
+  {
+    scale = PowerBisectScale(a_arr, b_arr, p_passive, count, budget, 0.0f, 1.0f);
+  }
+  else
+  {
+    // 静态损耗已超预算时，先用黄金分割求凸总功率函数的最小点 s_min
+    const float kInvPhi = 0.6180339887498949f;
+    float lo = 0.0f;
+    float hi = 1.0f;
+    float x1 = hi - kInvPhi * (hi - lo);
+    float x2 = lo + kInvPhi * (hi - lo);
+    float f1 = PowerEvalScaledTotal(a_arr, b_arr, p_passive, count, x1);
+    float f2 = PowerEvalScaledTotal(a_arr, b_arr, p_passive, count, x2);
+    for (uint8_t iter = 0U; iter < 24U; ++iter)
+    {
+      if (f1 < f2)
+      {
+        hi = x2;
+        x2 = x1;
+        f2 = f1;
+        x1 = hi - kInvPhi * (hi - lo);
+        f1 = PowerEvalScaledTotal(a_arr, b_arr, p_passive, count, x1);
+      }
+      else
+      {
+        lo = x1;
+        x1 = x2;
+        f1 = f2;
+        x2 = lo + kInvPhi * (hi - lo);
+        f2 = PowerEvalScaledTotal(a_arr, b_arr, p_passive, count, x2);
+      }
+    }
+    float s_min = (f1 <= f2) ? x1 : x2;
+    float p_min_total = (f1 <= f2) ? f1 : f2;
+    if (p_min_total <= budget)
+    {
+      scale = PowerBisectScale(a_arr, b_arr, p_passive, count, budget, s_min,
+                               1.0f);
+    }
+    else
+    {
+      scale = s_min;
     }
   }
-  return after_p;
+
+  for (uint8_t i = 0U; i < count; ++i)
+  {
+    allocated_currents[i] = desired_currents[i] * scale;
+  }
+  return PowerEstimateTotal(models, allocated_currents, omegas, count);
 }
 
 static const float kPowerSysidScale[4] = {1.0f, 100.0f, 1000.0f, 10000.0f};

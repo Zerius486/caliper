@@ -39,7 +39,8 @@ typedef struct
   bool is_angle_initialized; // 连续角度初始化标志
   float given_angle;         // 目标角度（rad）
   float ff_omega;            // 速度前馈（rad/s，可选，默认0）
-  float ff_current;          // 电流/动力学前馈（A，可选，默认0）
+  float ff_accel;            // 参考加速度前馈（rad/s²，LADRC 模式入 u0）
+  float ff_current;          // 扰动抵消/电流前馈（A，可选，默认0）
   float omega;               // 当前角速度（rad/s）
   float given_omega;         // 目标角速度（rad/s）
   float current;             // 当前电流（A）
@@ -99,6 +100,20 @@ typedef struct
   PeripheralGuard guard;            // 统一外设生命周期守护对象
 } DjiMotor;
 
+// DJI电机只读原子快照结构体
+typedef struct
+{
+  float angle;                 // 当前单圈角度（rad）
+  float continuous_angle;      // 当前连续角度（rad）
+  int32_t total_round;         // 多圈计数
+  float omega;                 // 当前角速度（rad/s）
+  float current;               // 当前电流（A）
+  float temperature;           // 温度（℃）
+  bool is_angle_initialized;   // 连续角度初始化标志
+  bool is_enabled;             // 电机使能标志
+  PeripheralState guard_state; // 外设守护状态
+} DjiMotorSnapshot;
+
 // API函数声明
 float DjiMotorCurrentUnitsToAmperes(DjiMotorType type, int16_t current_units);
 int16_t DjiMotorCurrentAmperesToUnits(DjiMotorType type, float current_a);
@@ -111,6 +126,9 @@ bool DjiMotorEnable(DjiMotor *motor);
 void DjiMotorDisable(DjiMotor *motor);
 void DjiMotorSetDirection(DjiMotor *motor, int8_t direction);
 void DjiMotorSetFeedforward(DjiMotor *motor, float ff_omega, float ff_current);
+void DjiMotorSetLadrcFeedforward(DjiMotor *motor, float ref_dot, float ref_ddot,
+                                 float ff_dist_current);
+bool DjiMotorGetSnapshot(const DjiMotor *motor, DjiMotorSnapshot *out);
 bool DjiMotorSetLadrcBandwidth(DjiMotor *motor, float omega_0, float omega_c);
 bool DjiMotorSetLadrcB0(DjiMotor *motor, float b0);
 bool DjiMotorSetLadrcPeriodMs(DjiMotor *motor, uint32_t period_ms);

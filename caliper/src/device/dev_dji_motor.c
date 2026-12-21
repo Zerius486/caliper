@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "alg_conversion.h"
+#include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
 static bool DjiMotorGuardEnableHook(void *device_ptr)
@@ -13,7 +14,9 @@ static bool DjiMotorGuardEnableHook(void *device_ptr)
   {
     return false;
   }
+  uint32_t primask = BspEnterCritical();
   motor->state.is_enabled = true;
+  BspExitCritical(primask);
   return true;
 }
 
@@ -24,9 +27,11 @@ static void DjiMotorGuardDisableHook(void *device_ptr)
   {
     return;
   }
+  uint32_t primask = BspEnterCritical();
   motor->state.is_enabled = false;
   motor->state.given_current = 0.0f;
   motor->state.ff_omega = 0.0f;
+  motor->state.ff_accel = 0.0f;
   motor->state.ff_current = 0.0f;
   if (motor->ctrl_type == kDjiMotorCtrlLadrc)
   {
@@ -40,6 +45,7 @@ static void DjiMotorGuardDisableHook(void *device_ptr)
       PidReset(&motor->state.position_loop);
     }
   }
+  BspExitCritical(primask);
 }
 
 static void DjiMotorGuardResyncHook(void *device_ptr)
@@ -50,9 +56,11 @@ static void DjiMotorGuardResyncHook(void *device_ptr)
     return;
   }
   // 离线恢复后防暴冲重同步：复位控制状态并保持失能待命，重置连续角度基准
+  uint32_t primask = BspEnterCritical();
   motor->state.is_enabled = false;
   motor->state.given_current = 0.0f;
   motor->state.ff_omega = 0.0f;
+  motor->state.ff_accel = 0.0f;
   motor->state.ff_current = 0.0f;
   motor->state.is_angle_initialized = false;
   motor->state.total_round = 0;
@@ -68,6 +76,7 @@ static void DjiMotorGuardResyncHook(void *device_ptr)
       PidReset(&motor->state.position_loop);
     }
   }
+  BspExitCritical(primask);
 }
 
 static float DjiMotorCurrentLimitA(DjiMotorType type)
@@ -318,12 +327,40 @@ void DjiMotorSetDirection(DjiMotor *motor, int8_t direction)
     return;
   }
   int8_t normalized = (direction < 0) ? -1 : 1;
+  uint32_t primask = BspEnterCritical();
   if (motor->direction != normalized)
   {
     motor->direction = normalized;
     motor->state.is_angle_initialized = false;
     motor->state.total_round = 0;
   }
+  BspExitCritical(primask);
+}
+
+/**
+ * @brief 获取DJI电机反馈状态的原子快照（线程/ISR安全）
+ * @param motor DJI电机对象指针
+ * @param out 输出快照指针
+ * @return true 读取成功; false 参数为空
+ */
+bool DjiMotorGetSnapshot(const DjiMotor *motor, DjiMotorSnapshot *out)
+{
+  if (motor == NULL || out == NULL)
+  {
+    return false;
+  }
+  uint32_t primask = BspEnterCritical();
+  out->angle = motor->state.angle;
+  out->continuous_angle = motor->state.continuous_angle;
+  out->total_round = motor->state.total_round;
+  out->omega = motor->state.omega;
+  out->current = motor->state.current;
+  out->temperature = motor->state.temperature;
+  out->is_angle_initialized = motor->state.is_angle_initialized;
+  out->is_enabled = motor->state.is_enabled;
+  out->guard_state = motor->guard.state;
+  BspExitCritical(primask);
+  return true;
 }
 
 /**
@@ -341,11 +378,39 @@ void DjiMotorSetFeedforward(DjiMotor *motor, float ff_omega, float ff_current)
   if (motor->ctrl_type != kDjiMotorCtrlLadrc && motor->type != kDjiMotorGm6020)
   {
     motor->state.ff_omega = 0.0f;
+    motor->state.ff_accel = 0.0f;
     motor->state.ff_current = 0.0f;
     return;
   }
   motor->state.ff_omega = isfinite(ff_omega) ? ff_omega : 0.0f;
+  motor->state.ff_accel = 0.0f;
   motor->state.ff_current = isfinite(ff_current) ? ff_current : 0.0f;
+}
+
+/**
+ * @brief 设置 DJI 电机 LADRC 双语义前馈（区分参考加速度前馈与扰动抵消前馈）
+ * @param motor DJI电机结构体指针
+ * @param ref_dot 2阶位置环参考速度前馈（rad/s，1阶速度模式传 0.0f）
+ * @param ref_ddot 参考加速度前馈（rad/s²，进入 u0 且保留在 LESO u_prev 中）
+ * @param ff_dist_current 扰动抵消前馈电流（重力/摩擦等，A，从 LESO u_prev 剔除）
+ */
+void DjiMotorSetLadrcFeedforward(DjiMotor *motor, float ref_dot, float ref_ddot,
+                                 float ff_dist_current)
+{
+  if (motor == NULL)
+  {
+    return;
+  }
+  if (motor->ctrl_type != kDjiMotorCtrlLadrc)
+  {
+    motor->state.ff_omega = 0.0f;
+    motor->state.ff_accel = 0.0f;
+    motor->state.ff_current = 0.0f;
+    return;
+  }
+  motor->state.ff_omega = isfinite(ref_dot) ? ref_dot : 0.0f;
+  motor->state.ff_accel = isfinite(ref_ddot) ? ref_ddot : 0.0f;
+  motor->state.ff_current = isfinite(ff_dist_current) ? ff_dist_current : 0.0f;
 }
 
 /**
@@ -403,10 +468,7 @@ void DjiMotorTrackOutput(DjiMotor *motor, float executed_current_a)
   }
   if (motor->ctrl_type == kDjiMotorCtrlLadrc)
   {
-    float ff_current =
-        isfinite(motor->state.ff_current) ? motor->state.ff_current : 0.0f;
-    LadrcTrackOutput(&motor->state.ladrc_loop,
-                     executed_current_a - ff_current);
+    LadrcTrackTotalOutput(&motor->state.ladrc_loop, executed_current_a);
   }
   else if (motor->state.speed_loop.is_antiwindup_enabled)
   {
@@ -431,29 +493,41 @@ void DjiMotorUpdate(DjiMotor *motor, uint8_t *rx_data)
   uint16_t encoder = (uint16_t)(((uint16_t)rx_data[0] << 8) | rx_data[1]);
   int16_t rpm = (int16_t)(((uint16_t)rx_data[2] << 8) | rx_data[3]);
   int16_t current_units = (int16_t)(((uint16_t)rx_data[4] << 8) | rx_data[5]);
+  uint8_t temp_raw = rx_data[6];
 
-  float dir = (motor->direction < 0) ? -1.0f : 1.0f;
+  uint32_t primask = BspEnterCritical();
+  int8_t direction = motor->direction;
+  DjiMotorType type = motor->type;
+  BspExitCritical(primask);
+
+  float dir = (direction < 0) ? -1.0f : 1.0f;
   float raw_angle = EncoderToRadian(encoder);
-  motor->state.angle =
+  float angle =
       (dir < 0.0f && raw_angle > 0.0f) ? (2.0f * (float)M_PI - raw_angle) : raw_angle;
-  motor->state.omega = dir * RpmToRadS((float)rpm);
+  float omega = dir * RpmToRadS((float)rpm);
+  float current = dir * DjiMotorCurrentUnitsToAmperes(type, current_units);
+  bool has_temp = (type == kDjiMotorM3508 || type == kDjiMotorGm6020);
+  bool do_unwrap = (type == kDjiMotorM2006 || type == kDjiMotorM3508 ||
+                    type == kDjiMotorGm6020);
 
   // 先刷新外设心跳喂狗，若刚从离线态恢复则先触发 on_resync 重置连续角展开基准
   PeripheralGuardFeed(&motor->guard, HAL_GetTick());
 
-  if (motor->type == kDjiMotorM2006 || motor->type == kDjiMotorM3508 ||
-      motor->type == kDjiMotorGm6020)
+  primask = BspEnterCritical();
+  motor->state.angle = angle;
+  motor->state.omega = omega;
+  if (do_unwrap)
   {
     if (!motor->state.is_angle_initialized)
     {
       motor->state.total_round = 0;
-      motor->state.last_angle = motor->state.angle;
-      motor->state.continuous_angle = motor->state.angle;
+      motor->state.last_angle = angle;
+      motor->state.continuous_angle = angle;
       motor->state.is_angle_initialized = true;
     }
     else
     {
-      float delta = motor->state.angle - motor->state.last_angle;
+      float delta = angle - motor->state.last_angle;
       if (delta > (float)M_PI)
       {
         motor->state.total_round--;
@@ -462,19 +536,18 @@ void DjiMotorUpdate(DjiMotor *motor, uint8_t *rx_data)
       {
         motor->state.total_round++;
       }
-      motor->state.last_angle = motor->state.angle;
+      motor->state.last_angle = angle;
       motor->state.continuous_angle =
           (float)((double)motor->state.total_round * (2.0 * (double)M_PI) +
-                  (double)motor->state.angle);
+                  (double)angle);
     }
   }
-  motor->state.current =
-      dir * DjiMotorCurrentUnitsToAmperes(motor->type, current_units);
-
-  if (motor->type == kDjiMotorM3508 || motor->type == kDjiMotorGm6020)
+  motor->state.current = current;
+  if (has_temp)
   {
-    motor->state.temperature = (float)rx_data[6];
+    motor->state.temperature = (float)temp_raw;
   }
+  BspExitCritical(primask);
 }
 
 /**
@@ -487,8 +560,12 @@ void DjiMotorCurrentCalculate(DjiMotor *motor)
   {
     return;
   }
-  DjiMotorCurrentCalculateWithFeedback(motor, motor->state.continuous_angle,
-                                       motor->state.omega);
+  DjiMotorSnapshot snap;
+  if (!DjiMotorGetSnapshot(motor, &snap))
+  {
+    return;
+  }
+  DjiMotorCurrentCalculateWithFeedback(motor, snap.continuous_angle, snap.omega);
 }
 
 /**
@@ -513,6 +590,8 @@ void DjiMotorCurrentCalculateWithFeedback(DjiMotor *motor,
 
   float ff_omega =
       isfinite(motor->state.ff_omega) ? motor->state.ff_omega : 0.0f;
+  float ff_accel =
+      isfinite(motor->state.ff_accel) ? motor->state.ff_accel : 0.0f;
   float ff_current =
       isfinite(motor->state.ff_current) ? motor->state.ff_current : 0.0f;
 
@@ -520,9 +599,9 @@ void DjiMotorCurrentCalculateWithFeedback(DjiMotor *motor,
   {
     if (motor->mode == kDjiMotorModeSpeed)
     {
-      motor->state.given_current = LadrcCalculateWithFeedforward(
-          &motor->state.ladrc_loop, motor->state.given_omega, 0.0f,
-          ff_current, omega_feedback);
+      motor->state.given_current =
+          LadrcCalculateFull(&motor->state.ladrc_loop, motor->state.given_omega,
+                             ff_accel, 0.0f, ff_current, omega_feedback);
     }
     else if (motor->mode == kDjiMotorModePosition)
     {
@@ -531,9 +610,9 @@ void DjiMotorCurrentCalculateWithFeedback(DjiMotor *motor,
               ? DjiMotorPositionReference(motor, position_feedback,
                                           omega_feedback)
               : motor->state.given_angle;
-      motor->state.given_current = LadrcCalculateWithFeedforward(
-          &motor->state.ladrc_loop, position_reference, ff_omega, ff_current,
-          position_feedback);
+      motor->state.given_current =
+          LadrcCalculateFull(&motor->state.ladrc_loop, position_reference,
+                             ff_omega, ff_accel, ff_current, position_feedback);
     }
     else
     {
@@ -548,8 +627,8 @@ void DjiMotorCurrentCalculateWithFeedback(DjiMotor *motor,
                                              -current_limit, current_limit);
       if (motor->state.given_current != unclamped)
       {
-        LadrcTrackOutput(&motor->state.ladrc_loop,
-                         motor->state.given_current - ff_current);
+        LadrcTrackTotalOutput(&motor->state.ladrc_loop,
+                              motor->state.given_current);
       }
     }
     return;

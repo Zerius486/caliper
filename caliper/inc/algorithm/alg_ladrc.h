@@ -46,10 +46,11 @@ typedef struct
   float z1;        // 估计输出 y_hat
   float z2;        // 1阶时为总扰动 f_hat；2阶时为导数 y_dot_hat
   float z3;        // 2阶时为总扰动 f_hat；1阶时为 0
-  float u_prev;    // 上一拍实际执行控制量（剔除外部前馈后）
-  float reference; // 最近一次参考输入
-  float feedback;  // 最近一次测量反馈
-  float output;    // 最近一次最终控制输出
+  float u_prev;       // 上一拍实际执行控制量（不含扰动抵消前馈，保留参考加速度前馈）
+  float ff_dist_prev; // 上一拍扰动抵消前馈（重力/摩擦等）
+  float reference;    // 最近一次参考输入
+  float feedback;     // 最近一次测量反馈
+  float output;       // 最近一次最终控制输出
 } LadrcObject;
 
 void LadrcConfigInit(LadrcConfig *config, LadrcOrder order, float omega_0,
@@ -66,6 +67,9 @@ float LadrcCalculate(LadrcObject *ladrc, float reference, float feedback);
 float LadrcCalculateWithFeedforward(LadrcObject *ladrc, float reference,
                                     float ref_velocity, float ff_output,
                                     float feedback);
+float LadrcCalculateFull(LadrcObject *ladrc, float reference, float ref_dot,
+                         float ref_ddot, float ff_disturbance, float feedback);
 void LadrcTrackOutput(LadrcObject *ladrc, float executed_output);
+void LadrcTrackTotalOutput(LadrcObject *ladrc, float executed_total_output);
 
 #endif // ALG_LADRC_H

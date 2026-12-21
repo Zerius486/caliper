@@ -90,6 +90,12 @@ static const float kBmi088DefaultGravity = 9.81f;
 static const float kBmi088DefaultMotionAccelLpf = 0.0085f;
 static const float kBmi088DefaultGNormMotionThreshold = 0.5f;
 static const float kBmi088DefaultGyroMotionThreshold = 0.15f;
+static const uint16_t kBmi088DefaultTempReadDivider = 50U;
+static const float kBmi088DefaultHeaterWarmupTolC = 1.5f;
+static const uint32_t kBmi088DefaultZuptWindowMs = 300U;
+static const float kBmi088DefaultZuptGyroThreshold = 0.03f;
+static const float kBmi088DefaultZuptAccelThreshold = 0.25f;
+static const float kBmi088DefaultZuptR = 1.0e-4f;
 
 typedef struct
 {
@@ -155,6 +161,14 @@ void Bmi088ImuConfigInit(Bmi088ImuConfig *config, float dt)
   config->lever_arm_diff_lpf = 0.02f;
   config->g_norm_motion_threshold = kBmi088DefaultGNormMotionThreshold;
   config->gyro_motion_threshold = kBmi088DefaultGyroMotionThreshold;
+  config->temp_read_divider = kBmi088DefaultTempReadDivider;
+  config->heater_warmup_timeout_ms = 0U;
+  config->heater_warmup_tolerance_c = kBmi088DefaultHeaterWarmupTolC;
+  config->is_zupt_enabled = true;
+  config->zupt_window_ms = kBmi088DefaultZuptWindowMs;
+  config->zupt_gyro_threshold = kBmi088DefaultZuptGyroThreshold;
+  config->zupt_accel_threshold = kBmi088DefaultZuptAccelThreshold;
+  config->zupt_r = kBmi088DefaultZuptR;
 }
 
 static void Bmi088GuardDisableHook(void *device_ptr)
@@ -305,24 +319,27 @@ static void Bmi088Mat3TransMulVec(const float m[9], const float in[3],
   memcpy(out, temp, sizeof(temp));
 }
 
-static void Bmi088BuildRotationMatrix(const Euler *euler, float r[9])
+static void Bmi088BuildRotationMatrixFromQuat(Quaternion q, float r[9])
 {
-  const float sr = sinf(euler->roll);
-  const float cr = cosf(euler->roll);
-  const float sp = sinf(euler->pitch);
-  const float cp = cosf(euler->pitch);
-  const float sy = sinf(euler->yaw);
-  const float cy = cosf(euler->yaw);
-
-  r[0] = cy * cp;
-  r[1] = cy * sp * sr - sy * cr;
-  r[2] = cy * sp * cr + sy * sr;
-  r[3] = sy * cp;
-  r[4] = sy * sp * sr + cy * cr;
-  r[5] = sy * sp * cr - cy * sr;
-  r[6] = -sp;
-  r[7] = cp * sr;
-  r[8] = cp * cr;
+  float n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+  if (n2 < 1.0e-12f)
+  {
+    q = (Quaternion){.w = 1.0f, .x = 0.0f, .y = 0.0f, .z = 0.0f};
+  }
+  else
+  {
+    q = QuaternionNormalize(q);
+  }
+  const float w = q.w, x = q.x, y = q.y, z = q.z;
+  r[0] = 1.0f - 2.0f * (y * y + z * z);
+  r[1] = 2.0f * (x * y - w * z);
+  r[2] = 2.0f * (x * z + w * y);
+  r[3] = 2.0f * (x * y + w * z);
+  r[4] = 1.0f - 2.0f * (x * x + z * z);
+  r[5] = 2.0f * (y * z - w * x);
+  r[6] = 2.0f * (x * z - w * y);
+  r[7] = 2.0f * (y * z + w * x);
+  r[8] = 1.0f - 2.0f * (x * x + y * y);
 }
 
 /**
@@ -419,16 +436,16 @@ static void Bmi088UpdateCorrectedData(Bmi088Object *bmi088)
 static void Bmi088UpdateMotionAccel(Bmi088Object *bmi088)
 {
   float r[9];
-  float gravity_earth[3] = {0.0f, 0.0f, bmi088->imu_ekf.gravity};
+  float gravity_earth[3] = {0.0f, 0.0f, bmi088->imu_eskf.gravity};
   float gravity_body[3] = {0.0f, 0.0f, 0.0f};
   float alpha = 1.0f;
 
-  Bmi088BuildRotationMatrix(&bmi088->euler, r);
+  Bmi088BuildRotationMatrixFromQuat(bmi088->quaternion, r);
   Bmi088Mat3TransMulVec(r, gravity_earth, gravity_body);
-  if (bmi088->motion_accel_lpf > 0.0f && bmi088->imu_ekf.dt > 0.0f)
+  if (bmi088->motion_accel_lpf > 0.0f && bmi088->imu_eskf.dt > 0.0f)
   {
-    alpha =
-        bmi088->imu_ekf.dt / (bmi088->motion_accel_lpf + bmi088->imu_ekf.dt);
+    alpha = bmi088->imu_eskf.dt /
+            (bmi088->motion_accel_lpf + bmi088->imu_eskf.dt);
   }
 
   for (uint8_t i = 0; i < 3U; i++)
@@ -460,6 +477,10 @@ static void Bmi088InitEulerFromAccel(Bmi088Object *bmi088,
   for (uint16_t sample = 0; sample < sample_count; sample++)
   {
     (void)Bmi088Update(bmi088);
+    if (bmi088->is_heater_enabled && bmi088->temp_updated_this_step)
+    {
+      (void)Bmi088HeaterControl(bmi088);
+    }
     for (uint8_t i = 0; i < 3U; i++)
     {
       accel_sum[i] += bmi088->corrected_accel[i];
@@ -477,8 +498,46 @@ static void Bmi088InitEulerFromAccel(Bmi088Object *bmi088,
   float roll = atan2f(accel_sum[1], accel_sum[2]);
   float pitch = atan2f(-accel_sum[0], sqrtf(accel_sum[1] * accel_sum[1] +
                                             accel_sum[2] * accel_sum[2]));
-  ImuEkfSetEuler(&bmi088->imu_ekf, roll, pitch, 0.0f);
-  ImuEkfGetState(&bmi088->imu_ekf, &bmi088->euler, &bmi088->euler_rate);
+  ImuEskfSetEuler(&bmi088->imu_eskf, roll, pitch, 0.0f);
+  bmi088->quaternion = ImuEskfGetQuaternion(&bmi088->imu_eskf);
+  ImuEskfGetState(&bmi088->imu_eskf, &bmi088->euler, &bmi088->euler_rate);
+}
+
+static void Bmi088WaitHeaterWarmup(Bmi088Object *bmi088, uint32_t timeout_ms,
+                                   float tolerance_c)
+{
+  if (!bmi088->is_heater_enabled || timeout_ms == 0U)
+  {
+    return;
+  }
+  float tol = (isfinite(tolerance_c) && tolerance_c > 0.0f)
+                  ? tolerance_c
+                  : kBmi088DefaultHeaterWarmupTolC;
+  uint32_t start_tick = HAL_GetTick();
+  uint32_t stable_count = 0U;
+  while ((uint32_t)(HAL_GetTick() - start_tick) < timeout_ms)
+  {
+    if (!Bmi088ReadRawTemperature(bmi088))
+    {
+      break;
+    }
+    bmi088->temperature =
+        bmi088->raw.temperature * kBmi088TempFactor + kBmi088TempOffset;
+    (void)Bmi088HeaterControl(bmi088);
+    if (fabsf(bmi088->temperature - bmi088->heater_target_temperature) <= tol)
+    {
+      stable_count++;
+      if (stable_count >= 10U)
+      {
+        break;
+      }
+    }
+    else
+    {
+      stable_count = 0U;
+    }
+    Bmi088DelayMs(10U);
+  }
 }
 
 /**
@@ -507,6 +566,9 @@ Bmi088Status Bmi088Init(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
   bmi088->accel_scale = 1.0f;
   bmi088->g_norm = kBmi088DefaultGravity;
   bmi088->motion_accel_lpf = kBmi088DefaultMotionAccelLpf;
+  bmi088->temp_read_divider = kBmi088DefaultTempReadDivider;
+  bmi088->temp_read_counter = 0U;
+  bmi088->quaternion = (Quaternion){.w = 1.0f, .x = 0.0f, .y = 0.0f, .z = 0.0f};
   Bmi088ImuSetInstallMatrix(bmi088, NULL);
 
   PeripheralOps ops = {
@@ -548,7 +610,22 @@ Bmi088Status Bmi088Init(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
 }
 
 /**
- * @brief 更新BMI088加速度、角速度和温度数据
+ * @brief 设置温度寄存器读取降频系数（BMI088 硬件温度刷新率仅 0.78 Hz）
+ * @param bmi088 BMI088对象指针
+ * @param divider 降频系数（0 或 1 表示每拍都读；默认 50，即 1 kHz 下 20 Hz）
+ */
+void Bmi088SetTempReadDivider(Bmi088Object *bmi088, uint16_t divider)
+{
+  if (bmi088 == NULL)
+  {
+    return;
+  }
+  bmi088->temp_read_divider = (divider == 0U) ? 1U : divider;
+  bmi088->temp_read_counter = 0U;
+}
+
+/**
+ * @brief 更新BMI088加速度、角速度和降频温度数据
  * @param bmi088 BMI088对象指针
  * @return 更新状态
  */
@@ -559,13 +636,22 @@ Bmi088Status Bmi088Update(Bmi088Object *bmi088)
     return kBmi088NoSensor;
   }
 
-  if (!Bmi088ReadRawAccel(bmi088) || !Bmi088ReadRawTemperature(bmi088) ||
+  uint16_t divider =
+      (bmi088->temp_read_divider == 0U) ? 1U : bmi088->temp_read_divider;
+  bool read_temp = (bmi088->temp_read_counter == 0U);
+  bmi088->temp_read_counter =
+      (uint16_t)((bmi088->temp_read_counter + 1U) % divider);
+  bmi088->temp_updated_this_step = false;
+
+  if (!Bmi088ReadRawAccel(bmi088) ||
+      (read_temp && !Bmi088ReadRawTemperature(bmi088)) ||
       !Bmi088ReadRawGyro(bmi088))
   {
     bmi088->status = kBmi088NoSensor;
     PeripheralGuardTriggerFault(&bmi088->guard, (uint32_t)bmi088->status);
     return bmi088->status;
   }
+  bmi088->temp_updated_this_step = read_temp;
   Bmi088UpdateScaledData(bmi088);
   Bmi088UpdateCorrectedData(bmi088);
 
@@ -574,11 +660,7 @@ Bmi088Status Bmi088Update(Bmi088Object *bmi088)
 }
 
 /**
- * @brief 初始化BMI088 IMU封装，内部包含传感器、EKF和可选恒温控制
- * @param bmi088 BMI088对象指针
- * @param hspi SPI句柄
- * @param config IMU封装配置
- * @return 初始化状态
+ * @brief 初始化BMI088 IMU封装（先启加热并可选预热，再执行标定与初始姿态估计）
  */
 Bmi088Status Bmi088ImuInit(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
                            const Bmi088ImuConfig *config)
@@ -594,21 +676,65 @@ Bmi088Status Bmi088ImuInit(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
     return status;
   }
 
-  if (ImuEkfInit(&bmi088->imu_ekf, config->dt, config->gravity) != 0)
+  if (ImuEskfInit(&bmi088->imu_eskf, config->dt, config->gravity) != 0)
   {
-    bmi088->status = kBmi088ImuEkfInitError;
+    bmi088->status = kBmi088ImuEskfInitError;
     PeripheralGuardTriggerFault(&bmi088->guard, (uint32_t)bmi088->status);
     return bmi088->status;
   }
-  ImuEkfSetQr(&bmi088->imu_ekf, config->q_diag, config->r_diag);
+  ImuEskfSetQr(&bmi088->imu_eskf, config->q_diag, config->r_diag);
+  bmi088->quaternion = ImuEskfGetQuaternion(&bmi088->imu_eskf);
   Bmi088ImuSetInstallMatrix(bmi088, config->install_matrix);
+  Bmi088SetTempReadDivider(bmi088, config->temp_read_divider > 0U
+                                       ? config->temp_read_divider
+                                       : kBmi088DefaultTempReadDivider);
   bmi088->is_imu_enabled = true;
-  bmi088->imu_ekf_status = kAlgMatrixOk;
+  bmi088->imu_eskf_status = kAlgMatrixOk;
   bmi088->motion_accel_lpf = (config->motion_accel_lpf > 0.0f)
                                  ? config->motion_accel_lpf
                                  : kBmi088DefaultMotionAccelLpf;
   LeverArmCompensatorInit(&bmi088->lever_arm, config->lever_arm,
                           config->lever_arm_diff_lpf);
+
+  bmi088->is_zupt_enabled = config->is_zupt_enabled;
+  bmi088->zupt_window_ms = (config->zupt_window_ms > 0U)
+                               ? config->zupt_window_ms
+                               : kBmi088DefaultZuptWindowMs;
+  bmi088->zupt_gyro_threshold =
+      (isfinite(config->zupt_gyro_threshold) &&
+       config->zupt_gyro_threshold > 0.0f)
+          ? config->zupt_gyro_threshold
+          : kBmi088DefaultZuptGyroThreshold;
+  bmi088->zupt_accel_threshold =
+      (isfinite(config->zupt_accel_threshold) &&
+       config->zupt_accel_threshold > 0.0f)
+          ? config->zupt_accel_threshold
+          : kBmi088DefaultZuptAccelThreshold;
+  bmi088->zupt_r = (isfinite(config->zupt_r) && config->zupt_r > 0.0f)
+                       ? config->zupt_r
+                       : kBmi088DefaultZuptR;
+  bmi088->zupt_stationary_ms = 0.0f;
+  bmi088->zupt_has_prev_gyro = false;
+  bmi088->zupt_active = false;
+
+  // 先启动恒温加热（可选阻塞预热至目标温度附近），再执行在线标定避免冷态零偏漂移
+  if (config->is_heater_enabled)
+  {
+    if (config->heater_htim == NULL || config->heater_pid_config == NULL)
+    {
+      bmi088->status = kBmi088HeaterConfigError;
+      PeripheralGuardTriggerFault(&bmi088->guard, (uint32_t)bmi088->status);
+      return bmi088->status;
+    }
+    Bmi088HeaterInit(bmi088, config->heater_htim, config->heater_channel,
+                     config->heater_pid_config,
+                     config->heater_target_temperature);
+    if (config->heater_warmup_timeout_ms > 0U)
+    {
+      Bmi088WaitHeaterWarmup(bmi088, config->heater_warmup_timeout_ms,
+                             config->heater_warmup_tolerance_c);
+    }
+  }
 
   if (config->is_auto_calibrate_enabled)
   {
@@ -647,28 +773,13 @@ Bmi088Status Bmi088ImuInit(Bmi088Object *bmi088, SPI_HandleTypeDef *hspi,
                              config->init_euler_sample_delay_ms);
   }
 
-  if (config->is_heater_enabled)
-  {
-    if (config->heater_htim == NULL || config->heater_pid_config == NULL)
-    {
-      bmi088->status = kBmi088HeaterConfigError;
-      PeripheralGuardTriggerFault(&bmi088->guard, (uint32_t)bmi088->status);
-      return bmi088->status;
-    }
-    Bmi088HeaterInit(bmi088, config->heater_htim, config->heater_channel,
-                     config->heater_pid_config,
-                     config->heater_target_temperature);
-  }
-
   bmi088->status = kBmi088NoError;
   PeripheralGuardEnable(&bmi088->guard);
   return bmi088->status;
 }
 
 /**
- * @brief 更新BMI088 IMU封装，内部完成传感器读取、恒温控制和EKF
- * @param bmi088 BMI088对象指针
- * @return 更新状态
+ * @brief 更新BMI088 IMU封装（降频控温、杆臂补偿、ESKF更新与保守ZUPT零偏修正）
  */
 Bmi088Status Bmi088ImuUpdate(Bmi088Object *bmi088)
 {
@@ -684,31 +795,80 @@ Bmi088Status Bmi088ImuUpdate(Bmi088Object *bmi088)
     return status;
   }
 
-  if (bmi088->is_heater_enabled)
+  // 仅在温度寄存器实际刷新拍执行恒温 PID，匹配低频热力学时间常数
+  if (bmi088->is_heater_enabled && bmi088->temp_updated_this_step)
   {
     bmi088->heater_duty_ratio = Bmi088HeaterControl(bmi088);
   }
 
-  // 先执行刚体杆臂效应补偿得到质心加速度 com_accel，再送入 IMU EKF，防止向心/切向加速度拉偏姿态
+  float est_bias[3] = {0.0f, 0.0f, 0.0f};
+  ImuEskfGetGyroBias(&bmi088->imu_eskf, est_bias);
   float lever_gyro[3] = {
-      bmi088->corrected_gyro[0] - bmi088->imu_ekf.x_data[3],
-      bmi088->corrected_gyro[1] - bmi088->imu_ekf.x_data[4],
-      bmi088->corrected_gyro[2] - bmi088->imu_ekf.x_data[5],
+      bmi088->corrected_gyro[0] - est_bias[0],
+      bmi088->corrected_gyro[1] - est_bias[1],
+      bmi088->corrected_gyro[2] - est_bias[2],
   };
   LeverArmCompensatorUpdate(&bmi088->lever_arm, bmi088->corrected_accel,
-                            lever_gyro, bmi088->imu_ekf.dt, bmi088->com_accel);
+                            lever_gyro, bmi088->imu_eskf.dt, bmi088->com_accel);
 
-  bmi088->imu_ekf_status =
-      ImuEkfStep(&bmi088->imu_ekf, bmi088->corrected_gyro, bmi088->com_accel);
-  if (bmi088->imu_ekf_status != kAlgMatrixOk)
+  bmi088->imu_eskf_status =
+      ImuEskfStep(&bmi088->imu_eskf, bmi088->corrected_gyro, bmi088->com_accel);
+  if (bmi088->imu_eskf_status != kAlgMatrixOk)
   {
-    bmi088->status = kBmi088ImuEkfUpdateError;
+    bmi088->status = kBmi088ImuEskfUpdateError;
     PeripheralGuardTriggerFault(&bmi088->guard, (uint32_t)bmi088->status);
     return bmi088->status;
   }
 
-  ImuEkfGetState(&bmi088->imu_ekf, &bmi088->euler, &bmi088->euler_rate);
-  ImuEkfGetGyroBias(&bmi088->imu_ekf, bmi088->gyro_bias);
+  // 保守静止零速修正（ZUPT）：连续静止超窗后才修正零偏，防止慢速转动误锁
+  bmi088->zupt_active = false;
+  if (bmi088->is_zupt_enabled)
+  {
+    float body_gyro[3] = {0.0f, 0.0f, 0.0f};
+    ImuEskfGetBodyGyro(&bmi088->imu_eskf, body_gyro);
+    float gyro_norm = Bmi088VectorNorm3(body_gyro);
+    float accel_norm = Bmi088VectorNorm3(bmi088->corrected_accel);
+    float accel_err = fabsf(accel_norm - bmi088->imu_eskf.gravity);
+    float gyro_delta = 0.0f;
+    if (bmi088->zupt_has_prev_gyro)
+    {
+      float dg[3] = {
+          bmi088->corrected_gyro[0] - bmi088->zupt_prev_gyro[0],
+          bmi088->corrected_gyro[1] - bmi088->zupt_prev_gyro[1],
+          bmi088->corrected_gyro[2] - bmi088->zupt_prev_gyro[2],
+      };
+      gyro_delta = Bmi088VectorNorm3(dg);
+    }
+    memcpy(bmi088->zupt_prev_gyro, bmi088->corrected_gyro,
+           sizeof(bmi088->zupt_prev_gyro));
+    bmi088->zupt_has_prev_gyro = true;
+
+    bool still = (gyro_norm < bmi088->zupt_gyro_threshold) &&
+                 (accel_err < bmi088->zupt_accel_threshold) &&
+                 (gyro_delta < bmi088->zupt_gyro_threshold);
+    if (still)
+    {
+      bmi088->zupt_stationary_ms += bmi088->imu_eskf.dt * 1000.0f;
+      if (bmi088->zupt_stationary_ms >= (float)bmi088->zupt_window_ms)
+      {
+        (void)ImuEskfUpdateZupt(&bmi088->imu_eskf, bmi088->corrected_gyro,
+                                bmi088->zupt_r);
+        bmi088->zupt_active = true;
+      }
+    }
+    else
+    {
+      bmi088->zupt_stationary_ms = 0.0f;
+    }
+  }
+  else
+  {
+    bmi088->zupt_stationary_ms = 0.0f;
+  }
+
+  bmi088->quaternion = ImuEskfGetQuaternion(&bmi088->imu_eskf);
+  ImuEskfGetState(&bmi088->imu_eskf, &bmi088->euler, &bmi088->euler_rate);
+  ImuEskfGetGyroBias(&bmi088->imu_eskf, bmi088->gyro_bias);
   Bmi088UpdateMotionAccel(bmi088);
   bmi088->update_count++;
   bmi088->is_data_ready = true;
@@ -717,7 +877,7 @@ Bmi088Status Bmi088ImuUpdate(Bmi088Object *bmi088)
 }
 
 /**
- * @brief 重置BMI088内部IMU EKF状态
+ * @brief 重置BMI088内部IMU ESKF状态
  * @param bmi088 BMI088对象指针
  */
 void Bmi088ImuReset(Bmi088Object *bmi088)
@@ -727,7 +887,8 @@ void Bmi088ImuReset(Bmi088Object *bmi088)
     return;
   }
 
-  ImuEkfReset(&bmi088->imu_ekf);
+  ImuEskfReset(&bmi088->imu_eskf);
+  bmi088->quaternion = ImuEskfGetQuaternion(&bmi088->imu_eskf);
   memset(&bmi088->euler, 0, sizeof(bmi088->euler));
   memset(&bmi088->euler_rate, 0, sizeof(bmi088->euler_rate));
   memset(bmi088->gyro_bias, 0, sizeof(bmi088->gyro_bias));
@@ -735,27 +896,56 @@ void Bmi088ImuReset(Bmi088Object *bmi088)
   memset(bmi088->motion_accel_body, 0, sizeof(bmi088->motion_accel_body));
   memset(bmi088->motion_accel_earth, 0, sizeof(bmi088->motion_accel_earth));
   LeverArmCompensatorReset(&bmi088->lever_arm);
+  bmi088->zupt_stationary_ms = 0.0f;
+  bmi088->zupt_has_prev_gyro = false;
+  bmi088->zupt_active = false;
   bmi088->update_count = 0U;
   bmi088->is_data_ready = false;
-  bmi088->imu_ekf_status = kAlgMatrixOk;
+  bmi088->imu_eskf_status = kAlgMatrixOk;
 }
 
 /**
- * @brief 设置BMI088内部IMU EKF的Q/R对角线
- * @param bmi088 BMI088对象指针
- * @param q_diag Q对角线，传NULL则不更新
- * @param r_diag R对角线，传NULL则不更新
+ * @brief 设置BMI088内部IMU ESKF的Q/R对角线
  */
-void Bmi088ImuSetEkfQr(Bmi088Object *bmi088,
-                       const float q_diag[kEkfImuStateSize],
-                       const float r_diag[kEkfImuMeasSize])
+void Bmi088ImuSetEskfQr(Bmi088Object *bmi088,
+                        const float q_diag[kEskfImuStateSize],
+                        const float r_diag[kEskfImuMeasSize])
 {
   if (bmi088 == NULL || !bmi088->is_imu_enabled)
   {
     return;
   }
 
-  ImuEkfSetQr(&bmi088->imu_ekf, q_diag, r_diag);
+  ImuEskfSetQr(&bmi088->imu_eskf, q_diag, r_diag);
+}
+
+/**
+ * @brief 获取 BMI088 当前无奇点姿态四元数
+ */
+Quaternion Bmi088ImuGetQuaternion(const Bmi088Object *bmi088)
+{
+  if (bmi088 == NULL || !bmi088->is_imu_enabled)
+  {
+    return (Quaternion){.w = 1.0f, .x = 0.0f, .y = 0.0f, .z = 0.0f};
+  }
+  return bmi088->quaternion;
+}
+
+/**
+ * @brief 运行期开关 BMI088 保守静止 ZUPT 修正
+ */
+void Bmi088ImuSetZuptEnabled(Bmi088Object *bmi088, bool enabled)
+{
+  if (bmi088 == NULL)
+  {
+    return;
+  }
+  bmi088->is_zupt_enabled = enabled;
+  if (!enabled)
+  {
+    bmi088->zupt_stationary_ms = 0.0f;
+    bmi088->zupt_active = false;
+  }
 }
 
 /**
@@ -866,6 +1056,10 @@ Bmi088Status Bmi088ImuCalibrate(Bmi088Object *bmi088, uint16_t sample_count,
     {
       return status;
     }
+    if (bmi088->is_heater_enabled && bmi088->temp_updated_this_step)
+    {
+      (void)Bmi088HeaterControl(bmi088);
+    }
     float g_norm = Bmi088VectorNorm3(bmi088->corrected_accel);
 
     if (sample == 0U)
@@ -930,7 +1124,7 @@ Bmi088Status Bmi088ImuCalibrate(Bmi088Object *bmi088, uint16_t sample_count,
     bmi088->gyro_offset[i] = gyro_sum[i] / (float)sample_count;
   }
   bmi088->g_norm = bmi088->calibration.g_norm;
-  bmi088->accel_scale = bmi088->imu_ekf.gravity / bmi088->g_norm;
+  bmi088->accel_scale = bmi088->imu_eskf.gravity / bmi088->g_norm;
   bmi088->calibration.is_valid = true;
   bmi088->is_gyro_offset_inited = true;
   bmi088->status = kBmi088NoError;

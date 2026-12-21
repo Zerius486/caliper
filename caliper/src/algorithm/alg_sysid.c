@@ -4,6 +4,17 @@
 #include <stddef.h>
 #include <string.h>
 
+static int SysidParamDim(SysidGravityMode mode)
+{
+  return (mode == kSysidGravityCosSin) ? 5 : 4;
+}
+
+static bool SysidGravityModeValid(SysidGravityMode mode)
+{
+  return mode == kSysidGravityNone || mode == kSysidGravityCos ||
+         mode == kSysidGravityCosSin;
+}
+
 /**
  * @brief 初始化固定尺寸积分辨识器
  * @param sysid 辨识器对象指针
@@ -20,13 +31,15 @@ bool SysidInit(SysidObject *sysid, const SysidConfig *config)
       !isfinite(config->memory_time) || config->memory_time < 0.0f ||
       !isfinite(config->minimum_speed) || config->minimum_speed < 0.0f ||
       config->current_delay_samples > SYSID_MAX_CURRENT_DELAY ||
-      (config->method != kSysidExponential && config->method != kSysidSubspace))
+      (config->method != kSysidExponential && config->method != kSysidSubspace) ||
+      !SysidGravityModeValid(config->gravity_mode))
   {
     return false;
   }
   memset(sysid, 0, sizeof(*sysid));
   sysid->config = *config;
-  for (int i = 0; i < 4; i++)
+  int dim = SysidParamDim(config->gravity_mode);
+  for (int i = 0; i < dim; i++)
   {
     sysid->covariance[i][i] = 10000.0f;
     sysid->information[i][i] = 0.0001;
@@ -37,9 +50,6 @@ bool SysidInit(SysidObject *sysid, const SysidConfig *config)
 
 /**
  * @brief 计算角速度方向，零速处使用连续过渡
- * @param omega 角速度（rad/s）
- * @param scale 角速度尺度（rad/s）
- * @return 摩擦方向
  */
 static float SysidDirection(float omega, float scale)
 {
@@ -47,56 +57,79 @@ static float SysidDirection(float omega, float scale)
 }
 
 /**
- * @brief 用Cholesky分解计算四维信息矩阵的逆
- * @param information 信息矩阵
- * @param covariance 协方差矩阵
+ * @brief 完全原地 Cholesky 对称正定矩阵求逆（零局部矩阵栈开销）
+ * @param mat 输入正定矩阵，成功后原地覆写为逆矩阵
+ * @param dim 有效阶数（1..SYSID_MAX_PARAMS）
  * @return 是否为有限正定矩阵
  */
-static bool SysidInvertInformation(const double information[4][4],
-                                   double covariance[4][4])
+static bool SysidInvertInPlace(double mat[SYSID_MAX_PARAMS][SYSID_MAX_PARAMS],
+                               int dim)
 {
-  double lower[4][4] = {0};
-  for (int i = 0; i < 4; i++)
+  // 1. 原地 Cholesky 分解：下三角存放 L
+  for (int i = 0; i < dim; i++)
   {
     for (int j = 0; j <= i; j++)
     {
-      double value = information[i][j];
+      double value = mat[i][j];
       for (int k = 0; k < j; k++)
       {
-        value -= lower[i][k] * lower[j][k];
+        value -= mat[i][k] * mat[j][k];
       }
       if (!isfinite(value) || (i == j && value <= 0.0))
       {
         return false;
       }
-      lower[i][j] = i == j ? sqrt(value) : value / lower[j][j];
+      mat[i][j] = (i == j) ? sqrt(value) : (value / mat[j][j]);
     }
   }
-  for (int column = 0; column < 4; column++)
+
+  // 2. 原地下三角求逆：下三角存放 L^{-1}（按行从左到右不覆写未读元素）
+  for (int i = 0; i < dim; i++)
   {
-    double value[4] = {0};
-    for (int i = 0; i < 4; i++)
+    double inv_diag = 1.0 / mat[i][i];
+    for (int j = 0; j < i; j++)
     {
-      double sum = i == column ? 1.0 : 0.0;
-      for (int j = 0; j < i; j++)
+      double sum = 0.0;
+      for (int k = j; k < i; k++)
       {
-        sum -= lower[i][j] * value[j];
+        sum += mat[i][k] * mat[k][j];
       }
-      value[i] = sum / lower[i][i];
-    }
-    for (int i = 3; i >= 0; i--)
-    {
-      double sum = value[i];
-      for (int j = i + 1; j < 4; j++)
-      {
-        sum -= lower[j][i] * value[j];
-      }
-      value[i] = sum / lower[i][i];
-      covariance[i][column] = value[i];
-      if (!isfinite(covariance[i][column]))
+      double entry = -sum * inv_diag;
+      if (!isfinite(entry))
       {
         return false;
       }
+      mat[i][j] = entry;
+    }
+    mat[i][i] = inv_diag;
+    if (!isfinite(mat[i][i]))
+    {
+      return false;
+    }
+  }
+
+  // 3. 原地计算 A^{-1} = (L^{-1})^T * L^{-1}（仅写下三角，随后镜像至上三角）
+  for (int i = 0; i < dim; i++)
+  {
+    for (int j = 0; j <= i; j++)
+    {
+      double sum = 0.0;
+      for (int k = i; k < dim; k++)
+      {
+        sum += mat[k][i] * mat[k][j];
+      }
+      if (!isfinite(sum))
+      {
+        return false;
+      }
+      mat[i][j] = sum;
+    }
+  }
+  for (int i = 0; i < dim; i++)
+  {
+    for (int j = 0; j < i; j++)
+    {
+      mat[j][i] = mat[i][j];
     }
   }
   return true;
@@ -104,18 +137,15 @@ static bool SysidInvertInformation(const double information[4][4],
 
 /**
  * @brief 累计回归向量与实际电流的充分统计量
- * @param statistics 统计结构体指针
- * @param x 归一化回归向量
- * @param y 归一化电流积分
- * @param decay 遗忘系数
  */
-static void SysidAccumulate(SysidStatistics *statistics, const float x[4],
-                            float y, float decay)
+static void SysidAccumulate(SysidStatistics *statistics,
+                            const float x[SYSID_MAX_PARAMS], int dim, float y,
+                            float decay)
 {
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < dim; i++)
   {
     statistics->output[i] = decay * statistics->output[i] + (double)x[i] * y;
-    for (int j = 0; j < 4; j++)
+    for (int j = 0; j < dim; j++)
     {
       statistics->information[i][j] =
           decay * statistics->information[i][j] + (double)x[i] * x[j];
@@ -127,18 +157,15 @@ static void SysidAccumulate(SysidStatistics *statistics, const float x[4],
 
 /**
  * @brief 计算指定模型在记录窗口上的残差平方和
- * @param statistics 回归统计结构体指针
- * @param coefficient 模型系数
- * @return 残差平方和
  */
 static double SysidResidual(const SysidStatistics *statistics,
-                            const double coefficient[4])
+                            const double coefficient[SYSID_MAX_PARAMS], int dim)
 {
   double residual = statistics->energy;
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < dim; i++)
   {
     residual -= 2.0 * coefficient[i] * statistics->output[i];
-    for (int j = 0; j < 4; j++)
+    for (int j = 0; j < dim; j++)
     {
       residual +=
           coefficient[i] * statistics->information[i][j] * coefficient[j];
@@ -148,52 +175,56 @@ static double SysidResidual(const SysidStatistics *statistics,
 }
 
 /**
- * @brief 枚举阻尼与摩擦约束并重新拟合自由参数
- * @param statistics 回归统计结构体指针
- * @param coefficient 最优系数输出
- * @param variance 惯量系数方差输出，可传NULL
- * @return 是否得到有限解，惯量正性由调用方检查
+ * @brief 枚举阻尼与摩擦非负约束并重新拟合自由参数（仅保留单份工作矩阵）
  */
-static bool SysidFit(const SysidStatistics *statistics, double coefficient[4],
-                     double *variance)
+static bool SysidFit(const SysidStatistics *statistics, int dim,
+                     double coefficient[SYSID_MAX_PARAMS], double *variance)
 {
   double best = INFINITY;
+  double work[SYSID_MAX_PARAMS][SYSID_MAX_PARAMS];
   for (unsigned int mask = 0U; mask < 4U; mask++)
   {
-    bool fixed[4] = {false, (mask & 1U) != 0U, (mask & 2U) != 0U, false};
-    double information[4][4];
-    double covariance[4][4];
-    for (int i = 0; i < 4; i++)
+    bool fixed[SYSID_MAX_PARAMS] = {false, (mask & 1U) != 0U,
+                                    (mask & 2U) != 0U, false, false};
+    for (int i = 0; i < dim; i++)
     {
-      for (int j = 0; j < 4; j++)
+      for (int j = 0; j < dim; j++)
       {
-        information[i][j] = fixed[i] || fixed[j]
-                                ? (i == j ? 1.0 : 0.0)
-                                : statistics->information[i][j];
+        work[i][j] = (fixed[i] || fixed[j])
+                         ? (i == j ? 1.0 : 0.0)
+                         : statistics->information[i][j];
       }
     }
-    if (!SysidInvertInformation(information, covariance))
+    if (!SysidInvertInPlace(work, dim))
     {
       continue;
     }
-    double candidate[4] = {0};
-    for (int i = 0; i < 4; i++)
+    double candidate[SYSID_MAX_PARAMS] = {0};
+    bool finite_ok = true;
+    for (int i = 0; i < dim; i++)
     {
-      for (int j = 0; j < 4; j++)
+      if (fixed[i])
       {
-        if (!fixed[i] && !fixed[j])
+        continue;
+      }
+      for (int j = 0; j < dim; j++)
+      {
+        if (!fixed[j])
         {
-          candidate[i] += covariance[i][j] * statistics->output[j];
+          candidate[i] += work[i][j] * statistics->output[j];
         }
       }
+      if (!isfinite(candidate[i]))
+      {
+        finite_ok = false;
+        break;
+      }
     }
-    if (!isfinite(candidate[0]) || !isfinite(candidate[1]) ||
-        !isfinite(candidate[2]) || !isfinite(candidate[3]) ||
-        candidate[1] < 0.0 || candidate[2] < 0.0)
+    if (!finite_ok || candidate[1] < 0.0 || candidate[2] < 0.0)
     {
       continue;
     }
-    double residual = SysidResidual(statistics, candidate);
+    double residual = SysidResidual(statistics, candidate, dim);
     if (residual < best)
     {
       best = residual;
@@ -201,10 +232,10 @@ static bool SysidFit(const SysidStatistics *statistics, double coefficient[4],
       if (variance != NULL)
       {
         unsigned int parameters =
-            4U - (fixed[1] ? 1U : 0U) - (fixed[2] ? 1U : 0U);
+            (unsigned int)dim - (fixed[1] ? 1U : 0U) - (fixed[2] ? 1U : 0U);
         double noise = fmax(residual, 1.0e-12 * statistics->energy);
         *variance = noise / fmax((double)statistics->count - parameters, 1.0) *
-                    covariance[0][0];
+                    work[0][0];
       }
     }
   }
@@ -213,9 +244,8 @@ static bool SysidFit(const SysidStatistics *statistics, double coefficient[4],
 
 /**
  * @brief 用相邻不重叠的动态数据段检验惯量与交叉预测
- * @param sysid 辨识器对象指针
  */
-static void SysidValidate(SysidObject *sysid)
+static void SysidValidate(SysidObject *sysid, int dim)
 {
   if (sysid->block.count < SYSID_VALIDATION_WINDOWS)
   {
@@ -223,20 +253,21 @@ static void SysidValidate(SysidObject *sysid)
   }
   sysid->validation_status = kSysidInsufficientSamples;
   sysid->validation_fitness = 0.0f;
-  double current[4], previous[4], current_variance, previous_variance;
+  double current[SYSID_MAX_PARAMS], previous[SYSID_MAX_PARAMS];
+  double current_variance, previous_variance;
   if (sysid->previous_block.count >= SYSID_VALIDATION_WINDOWS)
   {
     sysid->validation_status = kSysidInsufficientExcitation;
-    if (!SysidFit(&sysid->block, current, &current_variance) ||
-        !SysidFit(&sysid->previous_block, previous, &previous_variance))
+    if (!SysidFit(&sysid->block, dim, current, &current_variance) ||
+        !SysidFit(&sysid->previous_block, dim, previous, &previous_variance))
     {
       sysid->previous_block = sysid->block;
       memset(&sysid->block, 0, sizeof(sysid->block));
       return;
     }
-    double a = 1.0 - SysidResidual(&sysid->block, previous) /
+    double a = 1.0 - SysidResidual(&sysid->block, previous, dim) /
                          fmax(sysid->block.energy, 1.0e-12);
-    double b = 1.0 - SysidResidual(&sysid->previous_block, current) /
+    double b = 1.0 - SysidResidual(&sysid->previous_block, current, dim) /
                          fmax(sysid->previous_block.energy, 1.0e-12);
     sysid->validation_fitness = (float)fmin(a, b);
     bool validated = current[0] > 3.0 * sqrt(current_variance) &&
@@ -260,23 +291,19 @@ static void SysidValidate(SysidObject *sysid)
 }
 
 /**
- * @brief 按标量观测执行SIFt-RLS，不使用通用SVD
- * @param sysid 辨识器对象指针
- * @param x 归一化回归向量
- * @param error 一步预测误差
- * @param decay 遗忘系数
- * @return 是否更新成功
+ * @brief 按标量观测执行 SIFt-RLS（单工作矩阵原地求逆，压低栈占用）
  */
-static bool SysidSubspaceUpdate(SysidObject *sysid, const float x[4],
+static bool SysidSubspaceUpdate(SysidObject *sysid,
+                                const float x[SYSID_MAX_PARAMS], int dim,
                                 float error, float decay)
 {
-  double rx[4] = {0};
+  double rx[SYSID_MAX_PARAMS] = {0};
   double norm = 0.0;
   double projection = 0.0;
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < dim; i++)
   {
     norm += (double)x[i] * x[i];
-    for (int j = 0; j < 4; j++)
+    for (int j = 0; j < dim; j++)
     {
       rx[i] += sysid->information[i][j] * x[j];
     }
@@ -286,49 +313,61 @@ static bool SysidSubspaceUpdate(SysidObject *sysid, const float x[4],
   {
     return false;
   }
-  double information[4][4];
-  double covariance[4][4];
-  for (int i = 0; i < 4; i++)
+
+  double work[SYSID_MAX_PARAMS][SYSID_MAX_PARAMS];
+  double forget_coeff = (1.0 - decay) / projection;
+  for (int i = 0; i < dim; i++)
   {
-    for (int j = 0; j < 4; j++)
+    for (int j = 0; j < dim; j++)
     {
-      information[i][j] = sysid->information[i][j] -
-                          (1.0 - decay) * rx[i] * rx[j] / projection +
-                          (double)x[i] * x[j];
+      work[i][j] = sysid->information[i][j] - forget_coeff * rx[i] * rx[j] +
+                   (double)x[i] * x[j];
     }
   }
-  if (!SysidInvertInformation(information, covariance))
+  if (!SysidInvertInPlace(work, dim))
   {
     return false;
   }
-  for (int i = 0; i < 4; i++)
+
+  for (int i = 0; i < dim; i++)
   {
     double gain = 0.0;
-    for (int j = 0; j < 4; j++)
+    for (int j = 0; j < dim; j++)
     {
-      gain += covariance[i][j] * x[j];
+      gain += work[i][j] * x[j];
     }
     sysid->coefficient[i] += (float)(gain * error);
-    for (int j = 0; j < 4; j++)
+    for (int j = 0; j < dim; j++)
     {
-      sysid->covariance[i][j] = (float)covariance[i][j];
+      sysid->covariance[i][j] = (float)work[i][j];
+      sysid->information[i][j] +=
+          (double)x[i] * x[j] - forget_coeff * rx[i] * rx[j];
     }
   }
-  memcpy(sysid->information, information, sizeof(information));
   return true;
 }
 
 /**
- * @brief 用非重叠积分窗口更新电流坐标机械模型
- * @param sysid 辨识器对象指针
- * @param current 实际反馈电流（A）
- * @param omega 与控制器一致的角速度（rad/s）
- * @return 是否完成一个辨识窗口
+ * @brief 用非重叠积分窗口更新电流坐标机械模型（无角度版本，兼容原 4 参数接口）
  */
 bool SysidUpdate(SysidObject *sysid, float current, float omega)
 {
+  return SysidUpdateWithAngle(sysid, current, omega, 0.0f);
+}
+
+/**
+ * @brief 用非重叠积分窗口更新电流坐标机械模型（支持重力基函数模式）
+ * @param sysid 辨识器对象指针
+ * @param current 实际反馈电流（A）
+ * @param omega 与控制器一致的角速度（rad/s）
+ * @param angle 当前机构角度（rad，gravity_mode 为 None 时忽略）
+ * @return 是否完成一个辨识窗口
+ */
+bool SysidUpdateWithAngle(SysidObject *sysid, float current, float omega,
+                          float angle)
+{
   if (sysid == NULL || !sysid->initialized || !isfinite(current) ||
-      !isfinite(omega))
+      !isfinite(omega) || !isfinite(angle))
   {
     return false;
   }
@@ -345,19 +384,21 @@ bool SysidUpdate(SysidObject *sysid, float current, float omega)
     return false;
   }
   current = sysid->current_history[index];
-  float minimum_speed = sysid->config.minimum_speed > 0.0f
-                            ? sysid->config.minimum_speed
-                            : 0.01f * sysid->config.omega_scale;
+  const SysidConfig *config = &sysid->config;
+  int dim = SysidParamDim(config->gravity_mode);
+  float minimum_speed = config->minimum_speed > 0.0f
+                            ? config->minimum_speed
+                            : 0.01f * config->omega_scale;
   if (!sysid->has_sample)
   {
     sysid->has_sample = true;
     sysid->start_omega = omega;
     sysid->previous_omega = omega;
     sysid->previous_current = current;
+    sysid->previous_angle = angle;
     sysid->sliding_window = fabsf(omega) >= minimum_speed;
     return false;
   }
-  const SysidConfig *config = &sysid->config;
   float dt = config->sampling_time;
   sysid->sliding_window = sysid->sliding_window &&
                           fabsf(omega) >= minimum_speed &&
@@ -369,35 +410,58 @@ bool SysidUpdate(SysidObject *sysid, float current, float omega)
       (SysidDirection(omega, config->omega_scale) +
        SysidDirection(sysid->previous_omega, config->omega_scale)) *
       dt;
+  if (config->gravity_mode != kSysidGravityNone)
+  {
+    sysid->integral_cos +=
+        0.5f * (cosf(angle) + cosf(sysid->previous_angle)) * dt;
+    if (config->gravity_mode == kSysidGravityCosSin)
+    {
+      sysid->integral[3] +=
+          0.5f * (sinf(angle) + sinf(sysid->previous_angle)) * dt;
+    }
+  }
   sysid->previous_omega = omega;
   sysid->previous_current = current;
+  sysid->previous_angle = angle;
   sysid->elapsed += dt;
   if (sysid->elapsed + 0.25f * dt < config->window_time)
   {
     return false;
   }
 
-  float x[4] = {(omega - sysid->start_omega) / config->omega_scale,
-                sysid->integral[1] /
-                    (config->omega_scale * config->window_time),
-                sysid->integral[2] / config->window_time,
-                sysid->elapsed / config->window_time};
+  float x[SYSID_MAX_PARAMS] = {0};
+  x[0] = (omega - sysid->start_omega) / config->omega_scale;
+  x[1] = sysid->integral[1] / (config->omega_scale * config->window_time);
+  x[2] = sysid->integral[2] / config->window_time;
+  if (config->gravity_mode == kSysidGravityNone)
+  {
+    x[3] = sysid->elapsed / config->window_time;
+  }
+  else
+  {
+    x[3] = sysid->integral_cos / config->window_time;
+    if (config->gravity_mode == kSysidGravityCosSin)
+    {
+      x[4] = sysid->integral[3] / config->window_time;
+    }
+  }
   float y = sysid->integral[0] / (config->current_scale * config->window_time);
   if (!sysid->sliding_window)
   {
     sysid->rejected_windows++;
     memset(sysid->integral, 0, sizeof(sysid->integral));
+    sysid->integral_cos = 0.0f;
     sysid->elapsed = 0.0f;
     sysid->start_omega = omega;
     sysid->sliding_window = fabsf(omega) >= minimum_speed;
     return true;
   }
   float prediction = 0.0f;
-  float px[4] = {0};
-  for (int i = 0; i < 4; i++)
+  float px[SYSID_MAX_PARAMS] = {0};
+  for (int i = 0; i < dim; i++)
   {
     prediction += x[i] * sysid->coefficient[i];
-    for (int j = 0; j < 4; j++)
+    for (int j = 0; j < dim; j++)
     {
       px[i] += sysid->covariance[i][j] * x[j];
     }
@@ -407,7 +471,7 @@ bool SysidUpdate(SysidObject *sysid, float current, float omega)
                     : 1.0f;
   decay = fmaxf(decay, 0.5f);
   float denominator = decay;
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < dim; i++)
   {
     denominator += x[i] * px[i];
   }
@@ -415,14 +479,14 @@ bool SysidUpdate(SysidObject *sysid, float current, float omega)
   bool updated = false;
   if (config->method == kSysidSubspace)
   {
-    updated = SysidSubspaceUpdate(sysid, x, error, decay);
+    updated = SysidSubspaceUpdate(sysid, x, dim, error, decay);
   }
   else if (isfinite(denominator) && denominator > 1.0e-9f)
   {
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < dim; i++)
     {
       sysid->coefficient[i] += px[i] * error / denominator;
-      for (int j = i; j < 4; j++)
+      for (int j = i; j < dim; j++)
       {
         float value =
             (sysid->covariance[i][j] - px[i] * px[j] / denominator) / decay;
@@ -434,15 +498,15 @@ bool SysidUpdate(SysidObject *sysid, float current, float omega)
         sysid->covariance[j][i] = value;
       }
     }
-    // 单向运动时摩擦与偏置可能共线，限制未观测方向的协方差增长。
-    float scale[4];
-    for (int i = 0; i < 4; i++)
+    // 限制未观测方向的协方差增长
+    float scale[SYSID_MAX_PARAMS];
+    for (int i = 0; i < dim; i++)
     {
       scale[i] = sqrtf(fminf(10000.0f / sysid->covariance[i][i], 1.0f));
     }
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < dim; i++)
     {
-      for (int j = 0; j < 4; j++)
+      for (int j = 0; j < dim; j++)
       {
         sysid->covariance[i][j] *= scale[i] * scale[j];
       }
@@ -453,15 +517,16 @@ bool SysidUpdate(SysidObject *sysid, float current, float omega)
   {
     sysid->excitation = decay * sysid->excitation + x[0] * x[0];
     sysid->count++;
-    SysidAccumulate(&sysid->statistics, x, y, decay);
-    // 匀速窗口参与摩擦估计，不消耗惯量验证的数据段。
+    SysidAccumulate(&sysid->statistics, x, dim, y, decay);
+    // 匀速窗口参与摩擦/重力估计，不消耗惯量验证的数据段
     if (fabsf(x[0]) > 0.0002f)
     {
-      SysidAccumulate(&sysid->block, x, y, 1.0f);
-      SysidValidate(sysid);
+      SysidAccumulate(&sysid->block, x, dim, y, 1.0f);
+      SysidValidate(sysid, dim);
     }
   }
   memset(sysid->integral, 0, sizeof(sysid->integral));
+  sysid->integral_cos = 0.0f;
   sysid->elapsed = 0.0f;
   sysid->start_omega = omega;
   sysid->sliding_window = fabsf(omega) >= minimum_speed;
@@ -470,13 +535,10 @@ bool SysidUpdate(SysidObject *sysid, float current, float omega)
 
 /**
  * @brief 读取具有足够动态激励的机械模型
- * @param sysid 辨识器对象指针
- * @param model 模型输出指针
- * @return 模型是否可用于整定
  */
 bool SysidGetModel(const SysidObject *sysid, SysidModel *model)
 {
-  if (sysid == NULL || model == NULL)
+  if (sysid == NULL || model == NULL || !sysid->initialized)
   {
     return false;
   }
@@ -485,31 +547,92 @@ bool SysidGetModel(const SysidObject *sysid, SysidModel *model)
                         .status = sysid->count < 2U * SYSID_VALIDATION_WINDOWS
                                       ? kSysidInsufficientSamples
                                       : kSysidInvalidModel};
-  double coefficient[4];
-  // 约束拟合采用递推估计的局部二次目标，两个更新方法共用。
-  double covariance[4][4];
-  SysidStatistics objective = {0};
-  for (int i = 0; i < 4; i++)
+  int dim = SysidParamDim(sysid->config.gravity_mode);
+  for (int i = 0; i < dim; i++)
   {
-    for (int j = 0; j < 4; j++)
+    if (!isfinite(sysid->covariance[i][i]) || sysid->covariance[i][i] <= 0.0f)
     {
-      covariance[i][j] = sysid->covariance[i][j];
+      return false;
     }
   }
-  if (!SysidInvertInformation(covariance, objective.information))
+
+  // 直接在协方差 P 上以 Schur 补闭式求解 min_{theta_F=0} (theta-theta_hat)^T P^{-1} (theta-theta_hat)
+  double best_cost = INFINITY;
+  double coefficient[SYSID_MAX_PARAMS] = {0};
+  double c1 = (double)sysid->coefficient[1];
+  double c2 = (double)sysid->coefficient[2];
+  double p11 = (double)sysid->covariance[1][1];
+  double p12 = (double)sysid->covariance[1][2];
+  double p21 = (double)sysid->covariance[2][1];
+  double p22 = (double)sysid->covariance[2][2];
+
+  for (unsigned int mask = 0U; mask < 4U; mask++)
   {
-    return false;
-  }
-  for (int i = 0; i < 4; i++)
-  {
-    for (int j = 0; j < 4; j++)
+    bool fix1 = (mask & 1U) != 0U;
+    bool fix2 = (mask & 2U) != 0U;
+    double lam1 = 0.0;
+    double lam2 = 0.0;
+    double cost = 0.0;
+
+    if (fix1 && fix2)
     {
-      objective.output[i] +=
-          objective.information[i][j] * sysid->coefficient[j];
+      double det = p11 * p22 - p12 * p21;
+      if (!isfinite(det) || det <= 1.0e-18)
+      {
+        continue;
+      }
+      lam1 = (p22 * c1 - p12 * c2) / det;
+      lam2 = (p11 * c2 - p21 * c1) / det;
+      cost = c1 * lam1 + c2 * lam2;
     }
-    objective.energy += sysid->coefficient[i] * objective.output[i];
+    else if (fix1)
+    {
+      lam1 = c1 / p11;
+      cost = c1 * lam1;
+    }
+    else if (fix2)
+    {
+      lam2 = c2 / p22;
+      cost = c2 * lam2;
+    }
+    if (!isfinite(cost) || !isfinite(lam1) || !isfinite(lam2))
+    {
+      continue;
+    }
+
+    double candidate[SYSID_MAX_PARAMS] = {0};
+    bool ok = true;
+    for (int i = 0; i < dim; i++)
+    {
+      double val = (double)sysid->coefficient[i] -
+                   (double)sysid->covariance[i][1] * lam1 -
+                   (double)sysid->covariance[i][2] * lam2;
+      if (!isfinite(val))
+      {
+        ok = false;
+        break;
+      }
+      candidate[i] = val;
+    }
+    if (fix1)
+    {
+      candidate[1] = 0.0;
+    }
+    if (fix2)
+    {
+      candidate[2] = 0.0;
+    }
+    if (!ok || candidate[1] < 0.0 || candidate[2] < 0.0)
+    {
+      continue;
+    }
+    if (cost < best_cost)
+    {
+      best_cost = cost;
+      memcpy(coefficient, candidate, sizeof(coefficient));
+    }
   }
-  if (!SysidFit(&objective, coefficient, NULL))
+  if (!isfinite(best_cost))
   {
     return false;
   }
@@ -518,16 +641,43 @@ bool SysidGetModel(const SysidObject *sysid, SysidModel *model)
   model->viscous = (float)coefficient[1] * sysid->config.current_scale /
                    sysid->config.omega_scale;
   model->friction = (float)coefficient[2] * sysid->config.current_scale;
-  model->bias = (float)coefficient[3] * sysid->config.current_scale;
+  if (sysid->config.gravity_mode == kSysidGravityNone)
+  {
+    model->bias = (float)coefficient[3] * sysid->config.current_scale;
+    model->gravity_cos = 0.0f;
+    model->gravity_sin = 0.0f;
+    model->gravity_amplitude = 0.0f;
+    model->gravity_zero_angle = 0.0f;
+  }
+  else if (sysid->config.gravity_mode == kSysidGravityCos)
+  {
+    model->bias = 0.0f;
+    model->gravity_cos = (float)coefficient[3] * sysid->config.current_scale;
+    model->gravity_sin = 0.0f;
+    model->gravity_amplitude = fabsf(model->gravity_cos);
+    model->gravity_zero_angle =
+        (model->gravity_cos >= 0.0f) ? 0.0f : (float)M_PI;
+  }
+  else
+  {
+    model->bias = 0.0f;
+    model->gravity_cos = (float)coefficient[3] * sysid->config.current_scale;
+    model->gravity_sin = (float)coefficient[4] * sysid->config.current_scale;
+    model->gravity_amplitude = hypotf(model->gravity_cos, model->gravity_sin);
+    model->gravity_zero_angle =
+        atan2f(-model->gravity_sin, model->gravity_cos);
+  }
   model->fitness =
-      (float)(1.0 - SysidResidual(&sysid->statistics, coefficient) /
+      (float)(1.0 - SysidResidual(&sysid->statistics, coefficient, dim) /
                         fmax(sysid->statistics.energy, 1.0e-12));
   model->validation_fitness = sysid->validation_fitness;
   model->count = sysid->count;
   bool physical = isfinite(model->inertia) && model->inertia > 0.0f &&
                   isfinite(model->viscous) && model->viscous >= 0.0f &&
                   isfinite(model->friction) && isfinite(model->bias) &&
-                  isfinite(model->fitness) && model->fitness >= 0.75f;
+                  isfinite(model->gravity_cos) &&
+                  isfinite(model->gravity_sin) && isfinite(model->fitness) &&
+                  model->fitness >= 0.75f;
   if (model->count < 2U * SYSID_VALIDATION_WINDOWS)
   {
     model->status = kSysidInsufficientSamples;
@@ -549,13 +699,13 @@ bool SysidGetModel(const SysidObject *sysid, SysidModel *model)
 
 /**
  * @brief 清除跨阶段的积分窗口，保留已辨识参数与电流历史
- * @param sysid 辨识器对象指针
  */
 void SysidResetWindow(SysidObject *sysid)
 {
   if (sysid != NULL)
   {
     memset(sysid->integral, 0, sizeof(sysid->integral));
+    sysid->integral_cos = 0.0f;
     sysid->elapsed = 0.0f;
     sysid->has_sample = false;
   }
@@ -563,10 +713,6 @@ void SysidResetWindow(SysidObject *sysid)
 
 /**
  * @brief 初始化独立速度预测，后续样本不再修改模型
- * @param prediction 预测对象指针
- * @param config 采样与配对配置
- * @param model 待验证模型
- * @return 是否成功
  */
 bool SysidPredictionInit(SysidPrediction *prediction, const SysidConfig *config,
                          const SysidModel *model)
@@ -576,10 +722,12 @@ bool SysidPredictionInit(SysidPrediction *prediction, const SysidConfig *config,
       !isfinite(config->minimum_speed) || config->minimum_speed < 0.0f ||
       !isfinite(config->omega_scale) || config->omega_scale <= 0.0f ||
       config->current_delay_samples > SYSID_MAX_CURRENT_DELAY ||
+      !SysidGravityModeValid(config->gravity_mode) ||
       !isfinite(model->inertia) || model->inertia <= 0.0f ||
       !isfinite(model->viscous) || model->viscous < 0.0f ||
       !isfinite(model->friction) || model->friction < 0.0f ||
-      !isfinite(model->bias))
+      !isfinite(model->bias) || !isfinite(model->gravity_cos) ||
+      !isfinite(model->gravity_sin))
   {
     return false;
   }
@@ -590,17 +738,22 @@ bool SysidPredictionInit(SysidPrediction *prediction, const SysidConfig *config,
 }
 
 /**
- * @brief 用配对电流自由预测连续滑动片段，片段内不注入速度反馈
- * @param prediction 预测对象指针
- * @param current 实际反馈电流（A）
- * @param omega 当前角速度（rad/s）
- * @return 本周期是否计入预测误差
+ * @brief 用配对电流自由预测连续滑动片段（无角度版本，兼容原接口）
  */
 bool SysidPredictionUpdate(SysidPrediction *prediction, float current,
                            float omega)
 {
+  return SysidPredictionUpdateWithAngle(prediction, current, omega, 0.0f);
+}
+
+/**
+ * @brief 用配对电流自由预测连续滑动片段（支持扣除重力负载项）
+ */
+bool SysidPredictionUpdateWithAngle(SysidPrediction *prediction, float current,
+                                    float omega, float angle)
+{
   if (prediction == NULL || !isfinite(current) || !isfinite(omega) ||
-      prediction->model.inertia <= 0.0f)
+      !isfinite(angle) || prediction->model.inertia <= 0.0f)
   {
     return false;
   }
@@ -639,7 +792,14 @@ bool SysidPredictionUpdate(SysidPrediction *prediction, float current,
   }
   const SysidModel *model = &prediction->model;
   float dt = prediction->config.sampling_time;
-  float input = 0.5f * (current + prediction->previous_current) - model->bias;
+  float gravity_load = 0.0f;
+  if (prediction->config.gravity_mode != kSysidGravityNone)
+  {
+    gravity_load = model->gravity_cos * cosf(angle) +
+                   model->gravity_sin * sinf(angle);
+  }
+  float input =
+      0.5f * (current + prediction->previous_current) - model->bias - gravity_load;
   float velocity = prediction->predicted;
   float direction =
       velocity == 0.0f ? copysignf(1.0f, input) : copysignf(1.0f, velocity);
@@ -666,9 +826,6 @@ bool SysidPredictionUpdate(SysidPrediction *prediction, float current,
 
 /**
  * @brief 读取独立片段的速度预测质量
- * @param prediction 预测对象指针
- * @param model 模型及预测指标输出
- * @return 是否具有足够动态数据且预测通过
  */
 bool SysidPredictionGetResult(const SysidPrediction *prediction,
                               SysidModel *model)

@@ -1,5 +1,7 @@
 #include "alg_imu_ekf.h"
 
+#include <stdbool.h>
+
 #include "alg_conversion.h"
 #include "math.h"
 #include "string.h"
@@ -285,8 +287,38 @@ void ImuEkfSetEuler(ImuEkfObject *ekf, float roll, float pitch, float yaw)
   ekf->x_minus_data[1] = ekf->x_data[1];
   ekf->x_minus_data[2] = ekf->x_data[2];
 }
+static bool EkfInvertSym3(const float s[9], float inv[9])
+{
+  float c00 = s[4] * s[8] - s[5] * s[7];
+  float c01 = s[5] * s[6] - s[3] * s[8];
+  float c02 = s[3] * s[7] - s[4] * s[6];
+  float det = s[0] * c00 + s[1] * c01 + s[2] * c02;
+  if (!isfinite(det) || fabsf(det) <= 1.0e-18f)
+  {
+    return false;
+  }
+  float inv_det = 1.0f / det;
+  inv[0] = c00 * inv_det;
+  inv[1] = c01 * inv_det;
+  inv[2] = c02 * inv_det;
+  inv[3] = inv[1];
+  inv[4] = (s[0] * s[8] - s[2] * s[6]) * inv_det;
+  inv[5] = (s[2] * s[3] - s[0] * s[5]) * inv_det;
+  inv[6] = inv[2];
+  inv[7] = inv[5];
+  inv[8] = (s[0] * s[4] - s[1] * s[3]) * inv_det;
+  for (uint8_t i = 0U; i < 9U; ++i)
+  {
+    if (!isfinite(inv[i]))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * @brief 执行EKF
+ * @brief 执行EKF（利用 F=[F_aa, F_ab; 0, I]、H=[H_2col, 0] 与对角 Q/R 分块稀疏更新）
  * @param ekf EKF对象指针
  * @param gyro 陀螺仪角速度输入（rad/s）
  * @param accel 加速度输入（m/s²）
@@ -296,41 +328,68 @@ AlgMatrixStatus ImuEkfStep(ImuEkfObject *ekf,
                            const float gyro[kEkfImuInputSize],
                            const float accel[kEkfImuMeasSize])
 {
-  AlgMatrixStatus status;
-  uint8_t i;
   if ((ekf == NULL) || (gyro == NULL) || (accel == NULL) ||
       (ekf->is_inited == 0U))
   {
     return kAlgMatrixArgError;
   }
-  for (i = 0; i < kEkfImuInputSize; i++)
+  for (uint8_t i = 0U; i < kEkfImuInputSize; i++)
   {
     if (!isfinite(gyro[i]) || !isfinite(accel[i]))
     {
       return kAlgMatrixArgError;
     }
   }
+
   EkfPredictModelAndJacobian(ekf, gyro);
-  status = AlgMatrixTrans(&ekf->f, &ekf->f_t);
-  if (status != kAlgMatrixOk)
+
+  // 分块稀疏预测：P^- = F P F^T + Q，利用 F_ba = 0, F_bb = I_3
+  const float *f = ekf->f_data;
+  const float *p = ekf->p_data;
+  float *pm = ekf->p_minus_data;
+  float *tmp = ekf->temp_xx_1_data;
+  for (uint8_t r = 0U; r < 3U; ++r)
   {
-    return status;
+    for (uint8_t c = 0U; c < 3U; ++c)
+    {
+      float ab = 0.0f;
+      float aa = 0.0f;
+      for (uint8_t k = 0U; k < 3U; ++k)
+      {
+        float f_aa = f[r * 6U + k];
+        float f_ab = f[r * 6U + (k + 3U)];
+        ab += f_aa * p[k * 6U + (c + 3U)] + f_ab * p[(k + 3U) * 6U + (c + 3U)];
+        aa += f_aa * p[k * 6U + c] + f_ab * p[(k + 3U) * 6U + c];
+      }
+      pm[r * 6U + (c + 3U)] = ab;
+      pm[(c + 3U) * 6U + r] = ab;
+      tmp[r * 3U + c] = aa;
+    }
   }
-  status = AlgMatrixMult(&ekf->f, &ekf->p, &ekf->temp_xx_1);
-  if (status != kAlgMatrixOk)
+  for (uint8_t r = 0U; r < 3U; ++r)
   {
-    return status;
+    for (uint8_t c = 0U; c < 3U; ++c)
+    {
+      float sum = 0.0f;
+      for (uint8_t k = 0U; k < 3U; ++k)
+      {
+        sum += tmp[r * 3U + k] * f[c * 6U + k] +
+               pm[r * 6U + (k + 3U)] * f[c * 6U + (k + 3U)];
+      }
+      if (r == c)
+      {
+        sum += ekf->q_data[r * 6U + r];
+      }
+      pm[r * 6U + c] = sum;
+      float bb = p[(r + 3U) * 6U + (c + 3U)];
+      if (r == c)
+      {
+        bb += ekf->q_data[(r + 3U) * 6U + (r + 3U)];
+      }
+      pm[(r + 3U) * 6U + (c + 3U)] = bb;
+    }
   }
-  status = AlgMatrixMult(&ekf->temp_xx_1, &ekf->f_t, &ekf->p_minus);
-  if (status != kAlgMatrixOk)
-  {
-    return status;
-  }
-  status = AlgMatrixAdd(&ekf->p_minus, &ekf->q, &ekf->p_minus);
-  if (status != kAlgMatrixOk)
-  {
-    return status;
-  }
+
   // 强机动/碰撞自适应门控：模长偏离重力过多时抑制加计拉偏与零偏污染
   float accel_norm = sqrtf(accel[0] * accel[0] + accel[1] * accel[1] +
                            accel[2] * accel[2]);
@@ -349,118 +408,200 @@ AlgMatrixStatus ImuEkfStep(ImuEkfObject *ekf,
   float r_scale = 1.0f + 10.0f * norm_ratio * norm_ratio;
 
   EkfMeasurementModelAndJacobian(ekf);
-  for (i = 0; i < kEkfImuMeasSize; i++)
+  const float *h = ekf->h_data;
+  // H 仅前 2 列非零（roll, pitch）
+  float h00 = h[0 * 6U + 0U], h01 = h[0 * 6U + 1U];
+  float h10 = h[1 * 6U + 0U], h11 = h[1 * 6U + 1U];
+  float h20 = h[2 * 6U + 0U], h21 = h[2 * 6U + 1U];
+
+  float *hp = ekf->temp_zx_data;
+  for (uint8_t c = 0U; c < 6U; ++c)
   {
-    ekf->z_data[i] = accel[i];
+    float p0c = pm[0 * 6U + c];
+    float p1c = pm[1 * 6U + c];
+    hp[0 * 6U + c] = h00 * p0c + h01 * p1c;
+    hp[1 * 6U + c] = h10 * p0c + h11 * p1c;
+    hp[2 * 6U + c] = h20 * p0c + h21 * p1c;
   }
-  status = AlgMatrixTrans(&ekf->h, &ekf->h_t);
-  if (status != kAlgMatrixOk)
+
+  float *s = ekf->s_data;
+  s[0] = hp[0 * 6U + 0U] * h00 + hp[0 * 6U + 1U] * h01 + r_scale * ekf->r_data[0];
+  s[1] = hp[0 * 6U + 0U] * h10 + hp[0 * 6U + 1U] * h11;
+  s[2] = hp[0 * 6U + 0U] * h20 + hp[0 * 6U + 1U] * h21;
+  s[3] = s[1];
+  s[4] = hp[1 * 6U + 0U] * h10 + hp[1 * 6U + 1U] * h11 + r_scale * ekf->r_data[4];
+  s[5] = hp[1 * 6U + 0U] * h20 + hp[1 * 6U + 1U] * h21;
+  s[6] = s[2];
+  s[7] = s[5];
+  s[8] = hp[2 * 6U + 0U] * h20 + hp[2 * 6U + 1U] * h21 + r_scale * ekf->r_data[8];
+
+  float *s_inv = ekf->temp_zz_data;
+  if (!EkfInvertSym3(s, s_inv))
   {
-    return status;
+    return kAlgMatrixSingular;
   }
-  status = AlgMatrixMult(&ekf->h, &ekf->p_minus, &ekf->temp_zx);
-  if (status != kAlgMatrixOk)
+
+  float *k = ekf->k_data;
+  for (uint8_t r = 0U; r < 6U; ++r)
   {
-    return status;
+    float p_r0 = pm[r * 6U + 0U];
+    float p_r1 = pm[r * 6U + 1U];
+    float ph0 = p_r0 * h00 + p_r1 * h01;
+    float ph1 = p_r0 * h10 + p_r1 * h11;
+    float ph2 = p_r0 * h20 + p_r1 * h21;
+    for (uint8_t c = 0U; c < 3U; ++c)
+    {
+      k[r * 3U + c] = ph0 * s_inv[0 * 3U + c] + ph1 * s_inv[1 * 3U + c] +
+                      ph2 * s_inv[2 * 3U + c];
+    }
   }
-  status = AlgMatrixMult(&ekf->temp_zx, &ekf->h_t, &ekf->s);
-  if (status != kAlgMatrixOk)
+
+  ekf->z_data[0] = accel[0];
+  ekf->z_data[1] = accel[1];
+  ekf->z_data[2] = accel[2];
+  ekf->y_data[0] = accel[0] - ekf->z_pred_data[0];
+  ekf->y_data[1] = accel[1] - ekf->z_pred_data[1];
+  ekf->y_data[2] = accel[2] - ekf->z_pred_data[2];
+  for (uint8_t r = 0U; r < 6U; ++r)
   {
-    return status;
-  }
-  for (i = 0; i < kEkfImuMeasSize * kEkfImuMeasSize; i++)
-  {
-    ekf->s_data[i] += r_scale * ekf->r_data[i];
-  }
-  status = AlgMatrixInverse(&ekf->s, &ekf->temp_zz);
-  if (status != kAlgMatrixOk)
-  {
-    return status;
-  }
-  status = AlgMatrixMult(&ekf->p_minus, &ekf->h_t, &ekf->temp_xz);
-  if (status != kAlgMatrixOk)
-  {
-    return status;
-  }
-  status = AlgMatrixMult(&ekf->temp_xz, &ekf->temp_zz, &ekf->k);
-  if (status != kAlgMatrixOk)
-  {
-    return status;
-  }
-  status = AlgMatrixSub(&ekf->z, &ekf->z_pred, &ekf->y);
-  if (status != kAlgMatrixOk)
-  {
-    return status;
-  }
-  status = AlgMatrixMult(&ekf->k, &ekf->y, &ekf->temp_x1);
-  if (status != kAlgMatrixOk)
-  {
-    return status;
-  }
-  status = AlgMatrixAdd(&ekf->x_minus, &ekf->temp_x1, &ekf->x);
-  if (status != kAlgMatrixOk)
-  {
-    return status;
+    ekf->x_data[r] = ekf->x_minus_data[r] + k[r * 3U + 0U] * ekf->y_data[0] +
+                     k[r * 3U + 1U] * ekf->y_data[1] +
+                     k[r * 3U + 2U] * ekf->y_data[2];
   }
   ekf->x_data[0] = MathWrapPi(ekf->x_data[0]);
   ekf->x_data[1] = MathWrapPi(ekf->x_data[1]);
   ekf->x_data[2] = MathWrapPi(ekf->x_data[2]);
 
-  // Joseph 形式协方差更新：P = (I - K H) P^- (I - K H)^T + K (r_scale * R) K^T
-  status = AlgMatrixMult(&ekf->k, &ekf->h, &ekf->temp_xx_1);
-  if (status != kAlgMatrixOk)
+  // 稀疏 Joseph 形式协方差更新：M = P^- - K (H P^-), P = M - (M H^T) K^T + K (r_scale R) K^T
+  float *m = ekf->temp_xx_1_data;
+  for (uint8_t r = 0U; r < 6U; ++r)
   {
-    return status;
+    for (uint8_t c = 0U; c < 6U; ++c)
+    {
+      m[r * 6U + c] = pm[r * 6U + c] - (k[r * 3U + 0U] * hp[0 * 6U + c] +
+                                        k[r * 3U + 1U] * hp[1 * 6U + c] +
+                                        k[r * 3U + 2U] * hp[2 * 6U + c]);
+    }
   }
-  status = AlgMatrixSub(&ekf->i, &ekf->temp_xx_1, &ekf->temp_xx_2);
-  if (status != kAlgMatrixOk)
+  float r0 = r_scale * ekf->r_data[0];
+  float r1 = r_scale * ekf->r_data[4];
+  float r2 = r_scale * ekf->r_data[8];
+  for (uint8_t r = 0U; r < 6U; ++r)
   {
-    return status;
+    float m_r0 = m[r * 6U + 0U];
+    float m_r1 = m[r * 6U + 1U];
+    float mh0 = m_r0 * h00 + m_r1 * h01;
+    float mh1 = m_r0 * h10 + m_r1 * h11;
+    float mh2 = m_r0 * h20 + m_r1 * h21;
+    for (uint8_t c = 0U; c < 6U; ++c)
+    {
+      float mht_kt = mh0 * k[c * 3U + 0U] + mh1 * k[c * 3U + 1U] +
+                     mh2 * k[c * 3U + 2U];
+      float krkt = k[r * 3U + 0U] * r0 * k[c * 3U + 0U] +
+                   k[r * 3U + 1U] * r1 * k[c * 3U + 1U] +
+                   k[r * 3U + 2U] * r2 * k[c * 3U + 2U];
+      ekf->p_data[r * 6U + c] = m[r * 6U + c] - mht_kt + krkt;
+    }
   }
-  status = AlgMatrixMult(&ekf->temp_xx_2, &ekf->p_minus, &ekf->temp_xx_1);
-  if (status != kAlgMatrixOk)
+  EkfNormalizeCovariance(ekf->p_data);
+  ekf->corrected_gyro_data[0] = gyro[0] - ekf->x_data[3];
+  ekf->corrected_gyro_data[1] = gyro[1] - ekf->x_data[4];
+  ekf->corrected_gyro_data[2] = gyro[2] - ekf->x_data[5];
+  return kAlgMatrixOk;
+}
+
+/**
+ * @brief 静止零速修正（ZUPT）：直接观测陀螺三轴零偏（使水平静止时 Yaw 零偏 b_z 可观）
+ */
+AlgMatrixStatus ImuEkfUpdateZupt(ImuEkfObject *ekf,
+                                 const float gyro[kEkfImuInputSize],
+                                 float r_zupt)
+{
+  if ((ekf == NULL) || (gyro == NULL) || (ekf->is_inited == 0U) ||
+      !isfinite(r_zupt) || (r_zupt <= 0.0f))
   {
-    return status;
+    return kAlgMatrixArgError;
   }
-  status = AlgMatrixTrans(&ekf->temp_xx_2, &ekf->f_t);
-  if (status != kAlgMatrixOk)
+  for (uint8_t i = 0U; i < kEkfImuInputSize; ++i)
   {
-    return status;
+    if (!isfinite(gyro[i]))
+    {
+      return kAlgMatrixArgError;
+    }
   }
-  status = AlgMatrixMult(&ekf->temp_xx_1, &ekf->f_t, &ekf->p);
-  if (status != kAlgMatrixOk)
+
+  float *p = ekf->p_data;
+  float *s = ekf->s_data;
+  for (uint8_t r = 0U; r < 3U; ++r)
   {
-    return status;
+    for (uint8_t c = 0U; c < 3U; ++c)
+    {
+      s[r * 3U + c] = p[(r + 3U) * 6U + (c + 3U)] + ((r == c) ? r_zupt : 0.0f);
+    }
   }
-  status = AlgMatrixMult(&ekf->k, &ekf->r, &ekf->temp_xz);
-  if (status != kAlgMatrixOk)
+  float *s_inv = ekf->temp_zz_data;
+  if (!EkfInvertSym3(s, s_inv))
   {
-    return status;
+    return kAlgMatrixSingular;
   }
-  for (i = 0; i < kEkfImuStateSize * kEkfImuMeasSize; i++)
+
+  float *k = ekf->k_data;
+  for (uint8_t r = 0U; r < 6U; ++r)
   {
-    ekf->temp_xz_data[i] *= r_scale;
+    float p0 = p[r * 6U + 3U];
+    float p1 = p[r * 6U + 4U];
+    float p2 = p[r * 6U + 5U];
+    for (uint8_t c = 0U; c < 3U; ++c)
+    {
+      k[r * 3U + c] = p0 * s_inv[0 * 3U + c] + p1 * s_inv[1 * 3U + c] +
+                      p2 * s_inv[2 * 3U + c];
+    }
   }
-  status = AlgMatrixTrans(&ekf->k, &ekf->temp_zx);
-  if (status != kAlgMatrixOk)
+
+  float y[3] = {
+      gyro[0] - ekf->x_data[3],
+      gyro[1] - ekf->x_data[4],
+      gyro[2] - ekf->x_data[5],
+  };
+  for (uint8_t r = 0U; r < 6U; ++r)
   {
-    return status;
+    ekf->x_data[r] += k[r * 3U + 0U] * y[0] + k[r * 3U + 1U] * y[1] +
+                      k[r * 3U + 2U] * y[2];
   }
-  status = AlgMatrixMult(&ekf->temp_xz, &ekf->temp_zx, &ekf->temp_xx_1);
-  if (status != kAlgMatrixOk)
+  ekf->x_data[0] = MathWrapPi(ekf->x_data[0]);
+  ekf->x_data[1] = MathWrapPi(ekf->x_data[1]);
+  ekf->x_data[2] = MathWrapPi(ekf->x_data[2]);
+
+  float *m = ekf->temp_xx_1_data;
+  for (uint8_t r = 0U; r < 6U; ++r)
   {
-    return status;
+    for (uint8_t c = 0U; c < 6U; ++c)
+    {
+      m[r * 6U + c] = p[r * 6U + c] - (k[r * 3U + 0U] * p[3 * 6U + c] +
+                                       k[r * 3U + 1U] * p[4 * 6U + c] +
+                                       k[r * 3U + 2U] * p[5 * 6U + c]);
+    }
   }
-  status = AlgMatrixAdd(&ekf->p, &ekf->temp_xx_1, &ekf->temp_xx_2);
-  if (status == kAlgMatrixOk)
+  for (uint8_t r = 0U; r < 6U; ++r)
   {
-    memcpy(ekf->p_data, ekf->temp_xx_2_data, sizeof(ekf->p_data));
-    EkfNormalizeCovariance(ekf->p_data);
-    ekf->corrected_gyro_data[0] = gyro[0] - ekf->x_data[3];
-    ekf->corrected_gyro_data[1] = gyro[1] - ekf->x_data[4];
-    ekf->corrected_gyro_data[2] = gyro[2] - ekf->x_data[5];
+    float m0 = m[r * 6U + 3U];
+    float m1 = m[r * 6U + 4U];
+    float m2 = m[r * 6U + 5U];
+    for (uint8_t c = 0U; c < 6U; ++c)
+    {
+      float mht_kt =
+          m0 * k[c * 3U + 0U] + m1 * k[c * 3U + 1U] + m2 * k[c * 3U + 2U];
+      float krkt = r_zupt * (k[r * 3U + 0U] * k[c * 3U + 0U] +
+                             k[r * 3U + 1U] * k[c * 3U + 1U] +
+                             k[r * 3U + 2U] * k[c * 3U + 2U]);
+      p[r * 6U + c] = m[r * 6U + c] - mht_kt + krkt;
+    }
   }
-  return status;
+  EkfNormalizeCovariance(p);
+  ekf->corrected_gyro_data[0] = gyro[0] - ekf->x_data[3];
+  ekf->corrected_gyro_data[1] = gyro[1] - ekf->x_data[4];
+  ekf->corrected_gyro_data[2] = gyro[2] - ekf->x_data[5];
+  return kAlgMatrixOk;
 }
 /**
  * @brief 获取欧拉角估计
