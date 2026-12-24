@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **零 `.ioc` / CubeMX 依赖**：由 [`stm32cube_cli`](https://github.com/Zerius486/stm32cube_cli) 读取 [stm32.toml](stm32.toml) 按需拉取官方 HAL/CMSIS 并在 `generated/` 生成时钟树、外设/DMA 初始化与链接脚本，仓库彻底移除庞大的 `Drivers/` 与 `USER CODE` 注释。
+- **零 `.ioc` / CubeMX 依赖**：由 [`stm32cube_cli`](https://github.com/Zerius486/stm32cube_cli) 读取 [stm32.toml](stm32.toml) 按需拉取官方 HAL/CMSIS（并通过 [stm32.lock](stm32.lock) 锁定精确版本）并在 `generated/` 生成时钟树、外设/DMA 初始化与链接脚本，仓库彻底移除庞大的 `Drivers/` 与 `USER CODE` 注释。
 - **D-Cache + DMA 硬件一致性保护**：`board_pre_init()` 在开启 I-Cache / D-Cache 前配置 MPU，将 `RAM_D2`（`0x30000000`, `32 KB`）设为 Non-Cacheable，同时屏蔽外部 FMC/OCTOSPI 推测访问以防 AXI 死锁；6 路串口（含 2 路 RS485 硬件 DE 流控、1 路 SBUS 仅接收）RX 全部采用 `DMA_CIRCULAR` 无 FIFO 环形接收。
 - **分层模块化 C11 架构**：
   - `caliper/inc/bsp` & `caliper/src/bsp`：UART（DMA 环形收发 + 动态波特率）、SPI（BMI088）、FDCAN（1/2/3）、PWM、IWDG、环形流、耗时分析与临界区原语；
@@ -22,6 +22,7 @@
 ```text
 caliper/
 ├── stm32.toml                       # 声明式硬件配置（时钟、TIM6 时基、AXISRAM/RAM_D2、外设与 DMA）
+├── stm32.lock                       # HAL/CMSIS 固件包精确版本锁文件
 ├── CMakeLists.txt                   # 顶层构建（接入 generated/stm32_generated.cmake + FreeRTOS）
 ├── CMakePresets.json                # Debug / Release Ninja 预设
 ├── board/
@@ -43,17 +44,18 @@ caliper/
 ### 1. 环境准备
 
 - 编译工具链：`arm-none-eabi-gcc`、`cmake` (>= 3.22)、`ninja`
-- 代码生成与全流程 CLI：`stm32cube_cli`（>= `v0.2.0`）
+- 代码生成与全流程 CLI：`stm32cube_cli`（>= `v1.0.0`）
 
 ```bash
-uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v0.2.0
+uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v1.0.0
 stm32 doctor
 ```
 
 ### 2. 生成 BSP、编译与体积分析
 
 ```bash
-# 1. 从 stm32.toml 生成 HAL 配置、外设/DMA 初始化与链接脚本到 generated/
+# 1. 静态体检并从 stm32.toml / stm32.lock 生成 HAL 配置、外设/DMA 初始化与链接脚本到 generated/
+stm32 check
 stm32 gen
 
 # 2. 编译 Debug（或加 -r 编译 Release）
@@ -71,6 +73,7 @@ stm32 size --top 15
 ### 3. 烧录与串口调试
 
 ```bash
+stm32 run            # 按需增量生成 -> 编译 -> 烧录 -> 串口监视器（可加 --rtt 切换 RTT）
 stm32 flash -B -m    # 编译并烧录后自动开启 921600 串口监视器
 ```
 

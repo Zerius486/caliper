@@ -31,7 +31,7 @@ jobs:
           enable-cache: false
 
       - name: Install stm32cube_cli
-        run: uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v0.4.1
+        run: uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v1.0.0
 
       - name: Generate BSP and build
         run: |
