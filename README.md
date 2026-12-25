@@ -97,4 +97,4 @@ stm32 flash -B -m    # 编译并烧录后自动开启 921600 串口监视器
 
 ## 开源协议
 
-本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可协议（`LicenseRef-MITNC-1.0`）。
+本项目采用 [MITNC-1.1（MIT + No Capture）](LICENSE) 许可协议（`LicenseRef-MITNC-1.1`）。
