@@ -6,9 +6,24 @@
 #include "bsp_critical.h"
 #include "stm32h7xx_hal.h"
 
-// UART对象实例，放置于.dma_buffer段并按32字节对齐，保证Cortex-M7 Cache一致性
-UartObject g_uart_object[kUartNbr]
-    __attribute__((section(".dma_buffer"), aligned(32))) = {0};
+// 纯原始 DMA 收发缓冲区结构体，单独放入 Non-Cacheable .dma_buffer (NOLOAD) 并按 32B 对齐
+typedef struct
+{
+  uint8_t rx[kUartBufferSize] __attribute__((aligned(32)));
+  uint8_t tx[kUartBufferSize] __attribute__((aligned(32)));
+} UartDmaBuffer;
+
+// 控制元数据保留在 .bss（启动清零、可被 D-Cache 缓存，避免混入 NOLOAD 段）
+UartObject g_uart_object[kUartNbr] = {0};
+
+static UartDmaBuffer s_uart_dma_buffers[kUartNbr]
+    __attribute__((section(".dma_buffer"), aligned(32)));
+
+static void UartBindBuffers(uint8_t index)
+{
+  g_uart_object[index].rx_buffer = s_uart_dma_buffers[index].rx;
+  g_uart_object[index].tx_buffer = s_uart_dma_buffers[index].tx;
+}
 
 /**
  * @brief 获取已绑定UART句柄的对象实例索引
@@ -54,6 +69,7 @@ static uint8_t UartFindOrAllocIndex(UART_HandleTypeDef *huart)
   if (empty_index != 0xFFU)
   {
     g_uart_object[empty_index].huart = huart;
+    UartBindBuffers(empty_index);
   }
   BspExitCritical(primask);
   return empty_index;
@@ -100,7 +116,8 @@ bool UartSetBaudrate(UART_HandleTypeDef *huart, uint32_t baudrate)
 static void UartStartRxDma(uint32_t index)
 {
   UART_HandleTypeDef *huart = g_uart_object[index].huart;
-  if (huart == NULL)
+  uint8_t *rx_buffer = g_uart_object[index].rx_buffer;
+  if (huart == NULL || rx_buffer == NULL)
   {
     return;
   }
@@ -108,14 +125,12 @@ static void UartStartRxDma(uint32_t index)
   g_uart_object[index].rx_old_pos = 0U;
   __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_FEF |
                                    UART_CLEAR_NEF | UART_CLEAR_PEF);
-  if (HAL_UARTEx_ReceiveToIdle_DMA(huart, g_uart_object[index].rx_buffer,
-                                   kUartBufferSize) != HAL_OK)
+  if (HAL_UARTEx_ReceiveToIdle_DMA(huart, rx_buffer, kUartBufferSize) != HAL_OK)
   {
     (void)HAL_UART_AbortReceive(huart);
     __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_FEF |
                                      UART_CLEAR_NEF | UART_CLEAR_PEF);
-    (void)HAL_UARTEx_ReceiveToIdle_DMA(
-        huart, g_uart_object[index].rx_buffer, kUartBufferSize);
+    (void)HAL_UARTEx_ReceiveToIdle_DMA(huart, rx_buffer, kUartBufferSize);
   }
 }
 
@@ -133,6 +148,7 @@ void UartInit(UART_HandleTypeDef *huart, UartRxCallback callback)
   }
 
   memset(&g_uart_object[index], 0, sizeof(g_uart_object[index]));
+  UartBindBuffers((uint8_t)index);
   g_uart_object[index].huart = huart;
   g_uart_object[index].callback = callback;
   UartStartRxDma(index);
@@ -162,7 +178,7 @@ bool UartTransmitTry(UART_HandleTypeDef *huart, uint8_t *tx_data,
 {
   uint32_t index = UartFindOrAllocIndex(huart);
   if (index == 0xFFU || tx_data == NULL || tx_length == 0U ||
-      tx_length > kUartBufferSize)
+      tx_length > kUartBufferSize || g_uart_object[index].tx_buffer == NULL)
   {
     return false;
   }
@@ -227,6 +243,10 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t rx_pos)
 
   UartRxCallback callback = g_uart_object[index].callback;
   uint8_t *rx_buf = g_uart_object[index].rx_buffer;
+  if (rx_buf == NULL)
+  {
+    return;
+  }
 
   if (rx_pos > old_pos)
   {

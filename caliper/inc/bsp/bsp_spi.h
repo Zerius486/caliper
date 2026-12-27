@@ -1,6 +1,9 @@
 #ifndef BSP_SPI_H
 #define BSP_SPI_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "stm32h7xx_hal.h"
 
 // SPI缓冲区大小和外设数量
@@ -13,15 +16,15 @@ enum
 // SPI接收回调函数指针
 typedef void (*SpiRxCallback)(uint8_t *rx_buffer, uint16_t rx_length);
 
-// SPI对象结构体（DMA缓冲区置前并按32字节Cache Line对齐）
+// SPI对象控制元数据结构体（存放于 .bss，DMA 原始收发缓冲独立置于 .dma_buffer）
 typedef struct
 {
-  uint8_t rx_buffer[kSpiBufferSize] __attribute__((aligned(32))); // 接收缓冲区
-  uint8_t tx_buffer[kSpiBufferSize] __attribute__((aligned(32))); // 发送缓冲区
-  SPI_HandleTypeDef *hspi;           // SPI句柄
-  uint8_t *rx_buffer_user;           // 用户接收缓冲区
-  uint16_t transfer_length;          // 当前传输长度
-  SpiRxCallback callback;            // 接收回调函数指针
+  uint8_t *rx_buffer;       // 指向 .dma_buffer 接收缓冲区（32B 对齐）
+  uint8_t *tx_buffer;       // 指向 .dma_buffer 发送缓冲区（32B 对齐）
+  SPI_HandleTypeDef *hspi;  // SPI句柄
+  uint8_t *rx_buffer_user;  // 用户接收缓冲区
+  uint16_t transfer_length; // 当前传输长度
+  SpiRxCallback callback;   // 接收回调函数指针
 } SpiObject;
 
 extern SpiObject g_spi_object[kSpiNbr];
