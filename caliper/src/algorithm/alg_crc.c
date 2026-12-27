@@ -138,3 +138,49 @@ bool CheckCrc16(const uint8_t *data, uint16_t len)
       (uint16_t)(((uint16_t)data[len - 1U] << 8) | (uint16_t)data[len - 2U]);
   return GetCrc16(data, (uint16_t)(len - 2U)) == expected;
 }
+/**
+ * @brief 获取标准 CRC16-Modbus 校验值（poly=0xA001, init=0xFFFF，对齐 seria）
+ * @param data 数据指针
+ * @param len 数据长度（字节）
+ * @return CRC16-Modbus 校验值
+ */
+uint16_t GetCrc16Modbus(const uint8_t *data, uint16_t len)
+{
+  uint16_t crc = 0xFFFFU;
+  if (data == NULL)
+  {
+    return crc;
+  }
+  for (uint16_t i = 0U; i < len; ++i)
+  {
+    crc ^= (uint16_t)data[i];
+    for (uint8_t bit = 0U; bit < 8U; ++bit)
+    {
+      if ((crc & 0x0001U) != 0U)
+      {
+        crc = (uint16_t)((crc >> 1) ^ 0xA001U);
+      }
+      else
+      {
+        crc >>= 1;
+      }
+    }
+  }
+  return crc;
+}
+/**
+ * @brief 检查尾部附带小端 CRC16-Modbus 的数据帧
+ * @param data 数据指针
+ * @param len 含 2 字节校验值的数据总长度（字节）
+ * @return true 表示校验通过，false 表示长度不足或校验失败
+ */
+bool CheckCrc16Modbus(const uint8_t *data, uint16_t len)
+{
+  if (data == NULL || len < 3U)
+  {
+    return false;
+  }
+  uint16_t expected =
+      (uint16_t)(((uint16_t)data[len - 1U] << 8) | (uint16_t)data[len - 2U]);
+  return GetCrc16Modbus(data, (uint16_t)(len - 2U)) == expected;
+}

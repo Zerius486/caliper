@@ -12,4 +12,6 @@ uint8_t GetCrc8(const uint8_t *data, uint16_t len);
 uint16_t GetCrc16(const uint8_t *data, uint16_t len);
 bool CheckCrc8(const uint8_t *data, uint16_t len);
 bool CheckCrc16(const uint8_t *data, uint16_t len);
+uint16_t GetCrc16Modbus(const uint8_t *data, uint16_t len);
+bool CheckCrc16Modbus(const uint8_t *data, uint16_t len);
 #endif // ALG_CRC_H

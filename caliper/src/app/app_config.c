@@ -42,6 +42,7 @@ const AppChassisConfig g_app_chassis_config = {
     .wheel_radius = 0.0f,
     .max_speed = 0.0f,
     .max_omega = 0.0f,
+    .has_supercap = false,
 };
 
 const AppGimbalConfig g_app_gimbal_config = {

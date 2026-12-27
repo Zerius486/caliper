@@ -20,33 +20,42 @@ bool PidSetGains(PidObject *pid_object, float kp, float ki, float kd)
   {
     return false;
   }
-  float slope = pid_object->is_derivativeonfeedback_enabled
-                    ? -(pid_object->feedback - pid_object->previous_feedback) *
-                          pid_object->inv_dt
-                    : (pid_object->error - pid_object->previous_error) *
-                          pid_object->inv_dt;
-  float feedforward =
-      pid_object->is_feedforward_enabled
-          ? pid_object->kff *
-                (pid_object->reference - pid_object->previous_reference) *
-                pid_object->inv_dt
-          : 0.0f;
+  float slope = 0.0f;
+  float feedforward = 0.0f;
+  if (pid_object->has_sample && isfinite(pid_object->inv_dt) &&
+      pid_object->inv_dt > 0.0f)
+  {
+    slope = pid_object->is_derivativeonfeedback_enabled
+                ? -(pid_object->feedback - pid_object->previous_feedback) *
+                      pid_object->inv_dt
+                : (pid_object->error - pid_object->previous_error) *
+                      pid_object->inv_dt;
+    feedforward =
+        pid_object->is_feedforward_enabled
+            ? pid_object->kff *
+                  (pid_object->reference - pid_object->previous_reference) *
+                  pid_object->inv_dt
+            : 0.0f;
+  }
   float integral =
       pid_object->output - kp * pid_object->error - kd * slope - feedforward;
-  float integral_limit = pid_object->ki * pid_object->integral_max;
   pid_object->kp = kp;
   pid_object->ki = ki;
   pid_object->kd = kd;
-  pid_object->error_sum = ki > 0.0f ? integral / ki : 0.0f;
-  if (ki > 0.0f && pid_object->is_antiwindup_enabled)
+  // integral_max 固定为积分输出幅值上限（与 output 同量纲），切换 ki (含 0 <-> 非零) 不再改写该配置
+  if (ki > 0.0f)
   {
-    if (integral_limit > 0.0f)
+    if (pid_object->is_antiwindup_enabled &&
+        isfinite(pid_object->integral_max) && pid_object->integral_max >= 0.0f)
     {
-      pid_object->integral_max = integral_limit / ki;
+      integral = MathClamp(integral, -pid_object->integral_max,
+                           pid_object->integral_max);
     }
-    pid_object->error_sum =
-        MathClamp(pid_object->error_sum, -pid_object->integral_max,
-                  pid_object->integral_max);
+    pid_object->error_sum = integral / ki;
+  }
+  else
+  {
+    pid_object->error_sum = 0.0f;
   }
   return true;
 }
@@ -67,13 +76,15 @@ void PidTrackOutput(PidObject *pid_object, float output_difference,
     return;
   }
   float fraction = fminf(tracking_rate * pid_object->sampling_time, 1.0f);
-  pid_object->error_sum += fraction * output_difference / pid_object->ki;
-  if (pid_object->is_antiwindup_enabled && pid_object->integral_max > 0.0f)
+  float i_out = pid_object->ki * pid_object->error_sum +
+                fraction * output_difference;
+  if (pid_object->is_antiwindup_enabled && isfinite(pid_object->integral_max) &&
+      pid_object->integral_max >= 0.0f)
   {
-    pid_object->error_sum =
-        MathClamp(pid_object->error_sum, -pid_object->integral_max,
-                  pid_object->integral_max);
+    i_out = MathClamp(i_out, -pid_object->integral_max,
+                      pid_object->integral_max);
   }
+  pid_object->error_sum = i_out / pid_object->ki;
 }
 
 /**
@@ -92,7 +103,9 @@ void PidReset(PidObject *pid_object)
   pid_object->error = 0.0f;
   pid_object->error_sum = 0.0f;
   pid_object->previous_error = 0.0f;
+  pid_object->raw_output = 0.0f;
   pid_object->output = 0.0f;
+  pid_object->is_saturated = false;
   pid_object->previous_reference = 0.0f;
   pid_object->previous_feedback = 0.0f;
 }
@@ -151,7 +164,9 @@ float PidCalculate(PidObject *pid_object, float reference, float feedback)
   if (!pid_object->is_enabled || pid_object->sampling_time <= 0.0f ||
       !isfinite(reference) || !isfinite(feedback))
   {
+    pid_object->raw_output = 0.0f;
     pid_object->output = 0.0f;
+    pid_object->is_saturated = false;
     return 0.0f;
   }
   float current_error = reference - feedback;
@@ -199,54 +214,56 @@ float PidCalculate(PidObject *pid_object, float reference, float feedback)
   {
     is_integral_separate = true;
   }
-  if (!is_integral_separate)
+  float i_out = 0.0f;
+  if (pid_object->ki > 0.0f)
   {
-    bool is_integral_updated = true;
-    float i_out_potential =
-        pid_object->ki *
-        (pid_object->error_sum +
-         0.5f * (pid_object->error + pid_object->previous_error) *
-             pid_object->sampling_time);
-    if (pid_object->is_antiwindup_enabled)
+    if (!is_integral_separate)
     {
-      float total_output_potential = p_out + d_out + ff_out + i_out_potential;
-      if ((total_output_potential > pid_object->output_max &&
-           pid_object->error > 0.0f) ||
-          (total_output_potential < -pid_object->output_max &&
-           pid_object->error < 0.0f))
-      {
-        is_integral_updated = false;
-      }
-    }
-    if (is_integral_updated)
-    {
-      pid_object->error_sum +=
+      float delta_sum =
           0.5f * (pid_object->error + pid_object->previous_error) *
           pid_object->sampling_time;
+      float candidate_sum = pid_object->error_sum + delta_sum;
+      bool is_integral_updated = true;
+      if (pid_object->is_antiwindup_enabled)
+      {
+        float i_out_potential = pid_object->ki * candidate_sum;
+        float total_output_potential = p_out + d_out + ff_out + i_out_potential;
+        if ((total_output_potential > pid_object->output_max &&
+             pid_object->error > 0.0f) ||
+            (total_output_potential < -pid_object->output_max &&
+             pid_object->error < 0.0f))
+        {
+          is_integral_updated = false;
+        }
+      }
+      if (is_integral_updated)
+      {
+        pid_object->error_sum = candidate_sum;
+      }
+    }
+    i_out = pid_object->ki * pid_object->error_sum;
+    if (pid_object->is_antiwindup_enabled &&
+        isfinite(pid_object->integral_max) && pid_object->integral_max >= 0.0f)
+    {
+      i_out = MathClamp(i_out, -pid_object->integral_max,
+                        pid_object->integral_max);
+      pid_object->error_sum = i_out / pid_object->ki;
     }
   }
-  if (pid_object->is_antiwindup_enabled)
+  else
   {
-    if (pid_object->error_sum > pid_object->integral_max)
-    {
-      pid_object->error_sum = pid_object->integral_max;
-    }
-    else if (pid_object->error_sum < -pid_object->integral_max)
-    {
-      pid_object->error_sum = -pid_object->integral_max;
-    }
+    pid_object->error_sum = 0.0f;
   }
-  float i_out = 0.0f;
-  i_out = pid_object->ki * pid_object->error_sum;
-  pid_object->output = p_out + i_out + d_out + ff_out;
+  float raw_output = p_out + i_out + d_out + ff_out;
   if (pid_object->is_deadband_enabled)
   {
-    pid_object->output =
-        MathDeadband(pid_object->output, pid_object->deadband_threshold);
+    raw_output = MathDeadband(raw_output, pid_object->deadband_threshold);
   }
-  pid_object->output =
-      MathClamp(pid_object->output, -pid_object->output_max,
-                pid_object->output_max);
+  float clamped =
+      MathClamp(raw_output, -pid_object->output_max, pid_object->output_max);
+  pid_object->raw_output = raw_output;
+  pid_object->is_saturated = (clamped != raw_output);
+  pid_object->output = clamped;
   pid_object->previous_error = pid_object->error;
   return pid_object->output;
 }

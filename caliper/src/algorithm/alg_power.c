@@ -80,20 +80,31 @@ void PowerBudgetReset(PowerBudgetController *ctrl)
 }
 
 /**
- * @brief 根据裁判系统上限、缓冲能量与超电状态计算本拍功率预算
- * @param ctrl 控制器指针
- * @param referee_power_limit 裁判系统底盘功率上限（W）
- * @param referee_buffer_energy 裁判系统当前缓冲能量（J）
- * @param cap_online 超电通信是否在线
- * @param cap_energy_pct 超电剩余能量百分比（0~100）
- * @param cap_fault 超电自身是否上报故障/保护
- * @param now_ms 当前系统节拍（ms）
- * @return 本拍允许的底盘总电功率预算（W）
+ * @brief 纯裁判系统缓冲能量闭环预算更新（无超电车体推荐调用）
  */
-float PowerBudgetUpdate(PowerBudgetController *ctrl, float referee_power_limit,
-                        float referee_buffer_energy, bool cap_online,
-                        float cap_energy_pct, bool cap_fault, uint32_t now_ms)
+float PowerBudgetUpdateRefereeOnly(PowerBudgetController *ctrl,
+                                   float referee_power_limit,
+                                   float referee_buffer_energy)
 {
+  return PowerBudgetUpdateEx(ctrl, referee_power_limit, referee_buffer_energy,
+                             NULL);
+}
+
+/**
+ * @brief 可选超电的功率预算更新入口（supercap 为 NULL 或 !enabled 时退化为纯裁判闭环）
+ */
+float PowerBudgetUpdateEx(PowerBudgetController *ctrl,
+                          float referee_power_limit,
+                          float referee_buffer_energy,
+                          const PowerSupercapInput *supercap)
+{
+  bool cap_online = (supercap != NULL && supercap->enabled) && supercap->online;
+  float cap_energy_pct =
+      (supercap != NULL && supercap->enabled) ? supercap->energy_pct : 0.0f;
+  bool cap_fault = (supercap != NULL && supercap->enabled) && supercap->fault;
+  uint32_t now_ms = (supercap != NULL) ? supercap->now_ms : 0U;
+  bool use_supercap = (supercap != NULL && supercap->enabled);
+
   if (ctrl == NULL || !ctrl->initialized || !isfinite(referee_power_limit) ||
       referee_power_limit <= 0.0f)
   {
@@ -126,6 +137,13 @@ float PowerBudgetUpdate(PowerBudgetController *ctrl, float referee_power_limit,
                   1.0f);
     float danger_cap = min_power + (danger_at_edge - min_power) * danger_ratio;
     buffer_budget = fminf(buffer_budget, danger_cap);
+  }
+
+  if (!use_supercap || c->mode != kPowerModeSupercapAssist)
+  {
+    ctrl->supercap_active = false;
+    ctrl->power_budget = buffer_budget;
+    return ctrl->power_budget;
   }
 
   // 2. 自研超电健康度检查与故障/超时消抖锁存：异常退回纯裁判模式，连续恢复后自动解除
@@ -162,8 +180,8 @@ float PowerBudgetUpdate(PowerBudgetController *ctrl, float referee_power_limit,
     }
   }
 
-  if (c->mode == kPowerModeSupercapAssist && !ctrl->supercap_fault_latched &&
-      cap_data_valid && cap_energy_pct > c->supercap_energy_min &&
+  if (!ctrl->supercap_fault_latched && cap_data_valid &&
+      cap_energy_pct > c->supercap_energy_min &&
       safe_buffer > c->referee_buffer_danger)
   {
     // 叠加式连续超发：在 cap_energy_min 与 buffer_danger 边界均连续退回 buffer_budget，避免掉电反跳
@@ -188,6 +206,24 @@ float PowerBudgetUpdate(PowerBudgetController *ctrl, float referee_power_limit,
   }
 
   return ctrl->power_budget;
+}
+
+/**
+ * @brief 根据裁判系统上限、缓冲能量与超电状态计算本拍功率预算（兼容入口）
+ */
+float PowerBudgetUpdate(PowerBudgetController *ctrl, float referee_power_limit,
+                        float referee_buffer_energy, bool cap_online,
+                        float cap_energy_pct, bool cap_fault, uint32_t now_ms)
+{
+  PowerSupercapInput supercap = {
+      .enabled = (ctrl != NULL && ctrl->config.mode == kPowerModeSupercapAssist),
+      .online = cap_online,
+      .energy_pct = cap_energy_pct,
+      .fault = cap_fault,
+      .now_ms = now_ms,
+  };
+  return PowerBudgetUpdateEx(ctrl, referee_power_limit, referee_buffer_energy,
+                             supercap.enabled ? &supercap : NULL);
 }
 
 /**
@@ -641,6 +677,115 @@ float PowerAllocate(const PowerMotorModel *models, const float *desired_currents
     allocated_currents[i] = desired_currents[i] * scale;
   }
   return PowerEstimateTotal(models, allocated_currents, omegas, count);
+}
+
+/**
+ * @brief 按供电域执行“扭矩域 + 电流域”异构多级优先级功率分配
+ * @note 仅对 supply_domain == target_domain 的通道扣减与限幅，其余供电域原样透传。
+ *       因单电机功率模型 P = k_cu*u^2 + k_t*omega*u + k_iron*omega^2 + P0 对量纲 u 无关，
+ *       同一供电域内可混编 DM4310（Nm）与 M3508（A）通道，并按 priority 0..N-1 逐级分配。
+ */
+bool PowerAllocateByDomain(const PowerChannelInput *channels, uint8_t count,
+                           PowerSupplyDomain target_domain, float domain_budget,
+                           const PowerAllocStrategy *level_strategies,
+                           const float *level_budget_caps,
+                           PowerMultiAllocResult *result)
+{
+  if (channels == NULL || result == NULL || count == 0U ||
+      count > POWER_MAX_MOTORS || !isfinite(domain_budget))
+  {
+    return false;
+  }
+
+  memset(result, 0, sizeof(*result));
+  float remaining = (domain_budget > 0.0f) ? domain_budget : 0.0f;
+
+  // 先为非目标供电域原样透传并估算各自功率（不占用 target_domain 预算）
+  for (uint8_t i = 0U; i < count; ++i)
+  {
+    if (channels[i].supply_domain != target_domain)
+    {
+      float cmd =
+          isfinite(channels[i].desired_command) ? channels[i].desired_command
+                                                : 0.0f;
+      result->allocated_commands[i] = cmd;
+      result->channel_powers[i] =
+          PowerEstimateMotor(&channels[i].model, cmd, channels[i].omega);
+    }
+  }
+
+  float total_used = 0.0f;
+  for (uint8_t prio = 0U; prio < (uint8_t)POWER_MAX_PRIORITY_LEVELS; ++prio)
+  {
+    uint8_t idxs[POWER_MAX_MOTORS];
+    PowerMotorModel models[POWER_MAX_MOTORS];
+    float desired[POWER_MAX_MOTORS];
+    float omegas[POWER_MAX_MOTORS];
+    float weights[POWER_MAX_MOTORS];
+    float allocated[POWER_MAX_MOTORS];
+    uint8_t level_count = 0U;
+
+    for (uint8_t i = 0U; i < count; ++i)
+    {
+      if (channels[i].supply_domain != target_domain)
+      {
+        continue;
+      }
+      uint8_t ch_prio = channels[i].priority;
+      if (ch_prio >= (uint8_t)POWER_MAX_PRIORITY_LEVELS)
+      {
+        ch_prio = (uint8_t)(POWER_MAX_PRIORITY_LEVELS - 1U);
+      }
+      if (ch_prio != prio)
+      {
+        continue;
+      }
+      idxs[level_count] = i;
+      models[level_count] = channels[i].model;
+      desired[level_count] = isfinite(channels[i].desired_command)
+                                 ? channels[i].desired_command
+                                 : 0.0f;
+      omegas[level_count] =
+          isfinite(channels[i].omega) ? channels[i].omega : 0.0f;
+      weights[level_count] =
+          (isfinite(channels[i].weight) && channels[i].weight > 1.0e-6f)
+              ? channels[i].weight
+              : 1.0f;
+      level_count++;
+    }
+
+    if (level_count == 0U)
+    {
+      continue;
+    }
+
+    float level_budget = remaining;
+    if (level_budget_caps != NULL && isfinite(level_budget_caps[prio]) &&
+        level_budget_caps[prio] >= 0.0f)
+    {
+      level_budget = fminf(level_budget, level_budget_caps[prio]);
+    }
+    PowerAllocStrategy strategy =
+        (level_strategies != NULL) ? level_strategies[prio]
+                                   : kPowerAllocProportional;
+
+    float level_used =
+        PowerAllocate(models, desired, omegas, weights, level_count,
+                      level_budget, strategy, allocated);
+    for (uint8_t k = 0U; k < level_count; ++k)
+    {
+      uint8_t idx = idxs[k];
+      result->allocated_commands[idx] = allocated[k];
+      result->channel_powers[idx] =
+          PowerEstimateMotor(&models[k], allocated[k], omegas[k]);
+    }
+    total_used += level_used;
+    remaining = fmaxf(0.0f, remaining - level_used);
+  }
+
+  result->domain_total_power = total_used;
+  result->remaining_budget = remaining;
+  return true;
 }
 
 static const float kPowerSysidScale[4] = {1.0f, 100.0f, 1000.0f, 10000.0f};

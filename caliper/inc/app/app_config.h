@@ -8,9 +8,11 @@
 #ifndef APP_CONFIG_H
 #define APP_CONFIG_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "alg_kinetics.h"
+#include "alg_power.h"
 #include "stm32h7xx_hal.h"
 
 // 板卡角色枚举
@@ -66,8 +68,9 @@ typedef struct
   uint32_t tx_id;              // 指令CAN ID，组帧电机填写组ID
   uint32_t rx_id;              // 反馈CAN ID
   float reduction_ratio;       // 电机转速与输出轴转速之比
-  float zero_angle;            // 输出轴零位对应的电机角度（rad）
-  float direction;             // 电机正向与机构正向的关系，取1或-1
+  float zero_angle;              // 输出轴零位对应的电机角度（rad）
+  float direction;               // 电机正向与机构正向的关系，取1或-1
+  PowerSupplyDomain power_supply; // 电机实际归属的 24V 供电域（解耦机构与电源口）
 } AppMotorConfig;
 
 // 底盘机械配置结构体
@@ -78,6 +81,7 @@ typedef struct
   float wheel_radius;   // 驱动轮半径（m）
   float max_speed;      // 底盘平移速度上限（m/s）
   float max_omega;      // 底盘旋转角速度上限（rad/s）
+  bool has_supercap;    // 是否配置超级电容模块（false 为纯裁判缓冲能量模式）
 } AppChassisConfig;
 
 // 云台配置结构体，角度相对机构零位

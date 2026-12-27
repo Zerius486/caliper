@@ -18,13 +18,15 @@ typedef struct
   float previous_error;                 // 上一次误差
   float previous_reference;             // 上一次目标值
   float previous_feedback;              // 上一次反馈值
+  float raw_output;                     // 限幅前输出值（死区后、output_max 限幅前）
   float output;                         // 输出值
+  bool is_saturated;                    // 本拍输出是否被 output_max 限幅饱和
   bool is_derivativeonfeedback_enabled; // 微分先行使能标志
   bool is_feedforward_enabled;          // 前馈使能标志
   float kff;                            // 前馈增益
   bool is_antiwindup_enabled;           // 抗积分饱和使能标志
   float output_max;                     // 最大输出
-  float integral_max;                   // 最大积分
+  float integral_max;                   // 积分输出幅值上限（与 output 同量纲，不随 ki 漂移）
   bool is_deadband_enabled;             // 死区使能标志
   float deadband_threshold;             // 死区阈值
   bool is_integralseparate_enabled;     // 积分分离使能标志
@@ -43,7 +45,7 @@ typedef struct
   float kff;                            // 前馈增益
   bool is_antiwindup_enabled;           // 抗积分饱和使能标志
   float output_max;                     // 最大输出
-  float integral_max;                   // 最大积分
+  float integral_max;                   // 积分输出幅值上限（与 output 同量纲，不随 ki 漂移）
   bool is_deadband_enabled;             // 死区使能标志
   float deadband_threshold;             // 死区阈值
   bool is_integralseparate_enabled;     // 积分分离使能标志
