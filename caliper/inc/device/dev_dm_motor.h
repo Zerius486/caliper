@@ -64,6 +64,47 @@ typedef enum
   kDmMotorCommandClearError = 0xFB, // 清除电机错误
 } DmMotorCommand;
 
+// 达妙电机反馈错误码（高 4 位 ERR：仅 0x00/0x01 为正常态，其余均视为故障）
+typedef enum
+{
+  kDmMotorErrorDisabled = 0x00,                // 失能（正常）
+  kDmMotorErrorEnabled = 0x01,                 // 使能（正常）
+  kDmMotorErrorMotorUnidentified = 0x02,       // 电机侧未识别
+  kDmMotorErrorOutputShaftUnidentified = 0x03, // 输出轴未识别
+  kDmMotorErrorEncoderRead5 = 0x05,            // 读取编码器错误（5）
+  kDmMotorErrorEncoderRead7 = 0x07,            // 读取编码器错误（7）
+  kDmMotorErrorOverVoltage = 0x08,             // 过压
+  kDmMotorErrorUnderVoltage = 0x09,            // 欠压
+  kDmMotorErrorOverCurrent = 0x0A,             // 过流
+  kDmMotorErrorMosOverTemp = 0x0B,             // MOS 过温
+  kDmMotorErrorRotorOverTemp = 0x0C,           // 转子/线圈过温
+  kDmMotorErrorCommLost = 0x0D,                // 通信丢失
+  kDmMotorErrorOverload = 0x0E,                // 过载
+} DmMotorErrorCode;
+
+// DM 电机通用服务周期配置（ms）
+typedef struct
+{
+  uint32_t probe_period_ms;        // 探测/离线唤醒发送 0xFD 周期（默认 20ms）
+  uint32_t safe_disable_period_ms; // 安全失能态发送 0xFD 保活周期（默认 20ms）
+  uint32_t enable_retry_ms;        // 就绪待命态重试 0xFC 周期（默认 50ms）
+  uint32_t clear_err_retry_ms;     // 故障态重试 0xFB 周期（默认 100ms）
+} DmMotorServiceConfig;
+
+// DM 电机通用服务发送节流状态
+typedef struct
+{
+  uint32_t last_probe_ms;
+  uint32_t last_disable_ms;
+  uint32_t last_enable_ms;
+  uint32_t last_clear_err_ms;
+  bool has_probe_tx;
+  bool has_disable_tx;
+  bool has_enable_tx;
+  bool has_clear_tx;
+  bool was_enabled;
+} DmMotorServiceTracker;
+
 // 达妙电机状态结构体
 typedef struct
 {
@@ -126,6 +167,7 @@ typedef struct
 // 以下两个单位值换算接口仅用于J4310，MIT控制直接使用Nm。
 float DmMotorTorqueToCurrentUnits(float torque_nm);
 float DmMotorCurrentUnitsToTorque(float current_units);
+bool DmMotorErrorIsFault(uint8_t error_code);
 uint32_t DmMotorTxId(const DmMotor *motor);
 void DmMotorInit(DmMotor *motor, DmMotorType type, DmMotorMode mode,
                  uint32_t id, uint32_t master_id);
@@ -145,5 +187,14 @@ void DmMotorPackMit(const DmMotor *motor, uint8_t tx_data[8]);
 void DmMotorPackPositionVelocity(const DmMotor *motor, uint8_t tx_data[8]);
 void DmMotorPackVelocity(const DmMotor *motor, uint8_t tx_data[8]);
 void DmMotorPackForcePosition(const DmMotor *motor, uint8_t tx_data[8]);
+
+void DmMotorServiceConfigInit(DmMotorServiceConfig *config);
+void DmMotorServiceReset(DmMotorServiceTracker *tracker);
+bool DmMotorServiceStep(DmMotor *motor, DmMotorServiceTracker *tracker,
+                        const DmMotorServiceConfig *config, bool active,
+                        bool clear_fault_req, float kp, float kd, float angle,
+                        float omega_ff, float torque_ff, uint32_t now_ms,
+                        uint32_t *tx_id_out, uint8_t tx_data_out[8],
+                        bool *should_tx_out);
 
 #endif // DEV_DM_MOTOR_H

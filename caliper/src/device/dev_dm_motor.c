@@ -85,7 +85,13 @@ static uint16_t DmMotorFloatToUint(float value, float min, float max,
   }
   value = MathClamp(value, min, max);
   uint32_t max_int = (1UL << bits) - 1UL;
-  return (uint16_t)((value - min) * (float)max_int / span);
+  float scaled = (value - min) * (float)max_int / span + 0.5f;
+  uint32_t quantized = (scaled > 0.0f) ? (uint32_t)scaled : 0UL;
+  if (quantized > max_int)
+  {
+    quantized = max_int;
+  }
+  return (uint16_t)quantized;
 }
 
 /**
@@ -144,6 +150,16 @@ float DmMotorCurrentUnitsToTorque(float current_units)
   float current = MathClamp(current_units, -kDmMotorCurrentUnitsMax,
                             kDmMotorCurrentUnitsMax);
   return current * kDmMotorTorqueMax / kDmMotorCurrentUnitsMax;
+}
+
+/**
+ * @brief 判断达妙电机反馈错误码是否属于故障态（仅 0x00=失能、0x01=使能 为正常态）
+ * @param error_code 反馈帧高 4 位 ERR
+ * @return true 属于故障态（覆盖 0x02~0x07 编码器/识别错误及 >=0x08 硬件故障）
+ */
+bool DmMotorErrorIsFault(uint8_t error_code)
+{
+  return error_code > (uint8_t)kDmMotorErrorEnabled;
 }
 
 /**
@@ -322,8 +338,8 @@ void DmMotorUpdate(DmMotor *motor, const uint8_t rx_data[8])
   // 刷新通信心跳
   PeripheralGuardFeed(&motor->guard, HAL_GetTick());
 
-  // 硬件错误码联动状态机（达妙协议：0=失能，1=使能，>=0x08 为过压/欠压/过流/过温等硬件故障）
-  if (error_code >= 0x08U)
+  // 故障码联动状态机（达妙协议：仅 0x00=失能、0x01=使能 正常；0x02~0x07 识别/编码器错误及 >=0x08 硬件故障均为故障）
+  if (DmMotorErrorIsFault(error_code))
   {
     primask = BspEnterCritical();
     motor->state.error_code = error_code;
@@ -657,4 +673,183 @@ void DmMotorPackForcePosition(const DmMotor *motor, uint8_t tx_data[8])
   tx_data[5] = (uint8_t)(velocity_limit >> 8);
   tx_data[6] = (uint8_t)(current_limit & 0xFFU);
   tx_data[7] = (uint8_t)(current_limit >> 8);
+}
+
+/**
+ * @brief 使用默认重试周期初始化 DM 电机通用服务配置
+ * @param config 配置结构体指针
+ */
+void DmMotorServiceConfigInit(DmMotorServiceConfig *config)
+{
+  if (config == NULL)
+  {
+    return;
+  }
+  config->probe_period_ms = 20U;
+  config->safe_disable_period_ms = 20U;
+  config->enable_retry_ms = 50U;
+  config->clear_err_retry_ms = 100U;
+}
+
+/**
+ * @brief 清空 DM 电机通用服务节流状态
+ * @param tracker 状态结构体指针
+ */
+void DmMotorServiceReset(DmMotorServiceTracker *tracker)
+{
+  if (tracker == NULL)
+  {
+    return;
+  }
+  memset(tracker, 0, sizeof(*tracker));
+}
+
+/**
+ * @brief 总线无关的 DM 电机单拍服务状态机（探测/清错/失能/使能/MIT 打包）
+ * @note 在 Fault / Uninit / Probing / Offline / 非使能分支中均会清零 has_enable_tx，
+ *       确保清错或重连恢复至 Disabled 后首拍立即发送 0xFC 使能帧。
+ * @return true 表示当前处于闭环使能态且已生成有效 MIT 控制帧
+ */
+bool DmMotorServiceStep(DmMotor *motor, DmMotorServiceTracker *tracker,
+                        const DmMotorServiceConfig *config, bool active,
+                        bool clear_fault_req, float kp, float kd, float angle,
+                        float omega_ff, float torque_ff, uint32_t now_ms,
+                        uint32_t *tx_id_out, uint8_t tx_data_out[8],
+                        bool *should_tx_out)
+{
+  if (should_tx_out != NULL)
+  {
+    *should_tx_out = false;
+  }
+  if (tx_id_out != NULL)
+  {
+    *tx_id_out = 0U;
+  }
+  if (motor == NULL || tracker == NULL || tx_data_out == NULL)
+  {
+    return false;
+  }
+
+  DmMotorServiceConfig default_cfg;
+  const DmMotorServiceConfig *cfg = config;
+  if (cfg == NULL)
+  {
+    DmMotorServiceConfigInit(&default_cfg);
+    cfg = &default_cfg;
+  }
+
+  uint32_t tx_id = DmMotorTxId(motor);
+  if (tx_id_out != NULL)
+  {
+    *tx_id_out = tx_id;
+  }
+
+  uint32_t primask = BspEnterCritical();
+  PeripheralState state = motor->guard.state;
+  BspExitCritical(primask);
+
+  // 1. 故障态：按请求或重试周期发 0xFB 清错，禁止使能与力矩输出
+  if (state == kPeripheralStateFault)
+  {
+    tracker->was_enabled = false;
+    tracker->has_enable_tx = false;
+    if (clear_fault_req || !tracker->has_clear_tx ||
+        (uint32_t)(now_ms - tracker->last_clear_err_ms) >=
+            cfg->clear_err_retry_ms)
+    {
+      tracker->last_clear_err_ms = now_ms;
+      tracker->has_clear_tx = true;
+      DmMotorPackClearError(motor, tx_data_out);
+      if (should_tx_out != NULL)
+      {
+        *should_tx_out = true;
+      }
+    }
+    return false;
+  }
+
+  // 2. 未初始化、握手自检或离线态：周期发 0xFD 唤醒反馈
+  if (state == kPeripheralStateUninit || state == kPeripheralStateProbing ||
+      state == kPeripheralStateOffline)
+  {
+    tracker->was_enabled = false;
+    tracker->has_enable_tx = false;
+    if (!tracker->has_probe_tx ||
+        (uint32_t)(now_ms - tracker->last_probe_ms) >= cfg->probe_period_ms)
+    {
+      tracker->last_probe_ms = now_ms;
+      tracker->has_probe_tx = true;
+      DmMotorPackDisable(motor, tx_data_out);
+      if (should_tx_out != NULL)
+      {
+        *should_tx_out = true;
+      }
+    }
+    return false;
+  }
+
+  // 3. 安全失能或全局急停态：发 0xFD 退出电机模式并清零使能重试节流标记
+  if (!active || PeripheralManagerIsEmergencyStopped())
+  {
+    if (tracker->was_enabled || PeripheralIsEnabled(&motor->guard) ||
+        !tracker->has_disable_tx ||
+        (uint32_t)(now_ms - tracker->last_disable_ms) >=
+            cfg->safe_disable_period_ms)
+    {
+      tracker->last_disable_ms = now_ms;
+      tracker->has_disable_tx = true;
+      DmMotorPackDisable(motor, tx_data_out);
+      if (should_tx_out != NULL)
+      {
+        *should_tx_out = true;
+      }
+    }
+    tracker->was_enabled = false;
+    tracker->has_enable_tx = false;
+    return false;
+  }
+
+  // 4. 就绪待命态：首拍或超重试周期立即发 0xFC 使能
+  if (state == kPeripheralStateDisabled)
+  {
+    tracker->was_enabled = false;
+    if (!tracker->has_enable_tx ||
+        (uint32_t)(now_ms - tracker->last_enable_ms) >= cfg->enable_retry_ms)
+    {
+      tracker->last_enable_ms = now_ms;
+      tracker->has_enable_tx = true;
+      DmMotorPackEnable(motor, tx_data_out);
+      if (should_tx_out != NULL)
+      {
+        *should_tx_out = true;
+      }
+    }
+    return false;
+  }
+
+  // 5. 闭环使能态：生成 MIT 控制帧
+  if (state == kPeripheralStateEnabled)
+  {
+    float safe_kp = isfinite(kp) ? kp : 0.0f;
+    float safe_kd = isfinite(kd) ? kd : 0.0f;
+    float safe_angle = isfinite(angle) ? angle : 0.0f;
+    float safe_omega = isfinite(omega_ff) ? omega_ff : 0.0f;
+    float safe_torque = isfinite(torque_ff) ? torque_ff : 0.0f;
+
+    primask = BspEnterCritical();
+    motor->state.kp = safe_kp;
+    motor->state.kd = safe_kd;
+    BspExitCritical(primask);
+
+    DmMotorSetMitTarget(motor, safe_angle, safe_omega, safe_torque);
+    DmMotorPackMit(motor, tx_data_out);
+    if (should_tx_out != NULL)
+    {
+      *should_tx_out = true;
+    }
+    tracker->was_enabled = true;
+    return true;
+  }
+
+  return false;
 }
