@@ -106,7 +106,7 @@ typedef struct
 
 // 放置于 0 等待周期的 DTCMRAM，加速 1 kHz IMU 与 EKF 矩阵运算
 #if defined(__arm__) || defined(__thumb__)
-Bmi088Object g_bmi088 __attribute__((section(".dtcmram"))) = {0};
+Bmi088Object g_bmi088 __attribute__((section(".dtcmram")));
 #else
 Bmi088Object g_bmi088 = {0};
 #endif

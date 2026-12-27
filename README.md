@@ -11,8 +11,8 @@
 - **分层模块化 C11 架构**：
   - `caliper/inc/bsp` & `caliper/src/bsp`：UART（DMA 环形收发 + 动态波特率）、SPI（BMI088）、FDCAN（1/2/3）、PWM、IWDG、环形流、耗时分析与临界区原语；
   - `caliper/inc/device` & `caliper/src/device`：DJI/DM/LK 电机、BMI088 IMU、DT7 遥控器与统一外设守护状态机 `PeripheralGuard`（断连/失能强制零输出）；
-  - `caliper/inc/algorithm` & `caliper/src/algorithm`：纯 C11 矩阵运算、6 维 IMU EKF、Joseph 协方差卡尔曼、PID/ZOH LADRC/Fhan TD/DOB/前馈、功率分配、底盘动力学解算与在线系统辨识（`alg_sysid`）；
-  - `caliper/inc/app` & `caliper/src/app`：FreeRTOS 多任务调度（`Manager` / `Gimbal` / `Chassis` / `Shoot`）、RoboMaster 裁判系统（`RMUL`/`RMUC` 编译期切换）与对齐 `vernier` 的视觉火控协议。
+  - `caliper/inc/algorithm` & `caliper/src/algorithm`：纯 C11 矩阵运算、无奇点四元数 ESKF（`alg_imu_eskf`）/ 6 维 IMU EKF（`alg_imu_ekf`）、Joseph 协方差卡尔曼、PID/ZOH LADRC/Fhan TD/DOB/前馈、重力与非线性弹性补偿（`alg_gravity_comp`）、异构供电域功率分配（`alg_power`）、底盘动力学解算、在线系统辨识（`alg_sysid`）与 CRC8/CRC16/CRC16-Modbus（`alg_crc`）；
+  - `caliper/inc/app` & `caliper/src/app`：FreeRTOS 多任务调度（`Manager` / `Gimbal` / `Chassis` / `Shoot`）、RoboMaster 裁判系统（`RMUL`/`RMUC` 编译期切换）、对齐 `vernier` 的视觉火控协议与轻量 `seria` 调试链路（`app_seria_link`）。
 - **主机 C11 白盒测试**：提供零硬件依赖的主机桩环境（`tests/host/`），覆盖外设守护、电机/IMU/遥控驱动、RMUL/RMUC 协议、控制算法与 LADRC。
 
 ---
@@ -32,6 +32,7 @@ caliper/
 ├── caliper/
 │   ├── inc/                         # 公共头文件（bsp / device / algorithm / app）
 │   └── src/                         # 对应实现源码（bsp / device / algorithm / app）
+├── demos/                           # 最小化单外设 Bring-up Demo（bringup_zero / bringup_motor / bringup_axis）
 ├── third_party/                     # 独立管理的 FreeRTOS 第三方源码
 ├── tests/host/                      # 主机 C11 白盒桩测试（RMUL / RMUC）
 └── docs/                            # 算法、应用接入手册与架构图

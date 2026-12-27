@@ -245,7 +245,7 @@ static void TestDmMotors(void)
   float decoded_pos = (float)pos_u * 25.0f / 65535.0f - 12.5f;
   assert(NearF(decoded_pos, -9.0f, 0.01f));
 
-  /* Fault error_code >= 0x08 triggers Fault, blocks Enable, and does not corrupt valid omega/torque */
+  /* Fault error_code > 0x01 (e.g. 0x0A) triggers Fault, blocks Enable, and does not corrupt valid omega/torque */
   DmMotorSnapshot dm_before;
   assert(DmMotorGetSnapshot(&dm, &dm_before));
   HostAdvanceTick(2U);

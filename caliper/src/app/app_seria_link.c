@@ -6,11 +6,6 @@
 #include "alg_crc.h"
 #include "bsp_critical.h"
 
-static uint16_t ReadU16Le(const uint8_t *p)
-{
-  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
 static void WriteU16Le(uint8_t *p, uint16_t v)
 {
   p[0] = (uint8_t)(v & 0xFFU);
@@ -152,8 +147,6 @@ bool SeriaLinkSendFrame(SeriaLink *link, uint8_t *frame_buf,
   uint16_t crc_offset = (uint16_t)(frame_len - 2U);
   uint16_t crc = GetCrc16Modbus(frame_buf, crc_offset);
   WriteU16Le(&frame_buf[crc_offset], crc);
-  // 确保小端校验读取与主机端一致
-  (void)ReadU16Le;
 
   bool sent = UartTransmitTry(link->huart, frame_buf, frame_len);
   uint32_t primask = BspEnterCritical();

@@ -35,8 +35,21 @@ jobs:
 
       - name: Generate BSP and build
         run: |
-          stm32 check
-          stm32 gen
+          retry() {
+            local max=3
+            for attempt in $(seq 1 "$max"); do
+              if "$@"; then
+                return 0
+              fi
+              echo "Attempt ${attempt}/${max} failed: $*" >&2
+              if [ "$attempt" -lt "$max" ]; then
+                sleep 3
+              fi
+            done
+            return 1
+          }
+          retry stm32 check
+          retry stm32 gen
           stm32 build --preset ${{ matrix.preset }}
           stm32 size --preset ${{ matrix.preset }} --top 10
 
@@ -45,9 +58,12 @@ jobs:
         run: |
           cmake -B build/Release-RMUC -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release -DREFEREE_MODE=RMUC
           cmake --build build/Release-RMUC --parallel 2
-          for mode in BRINGUP_ZERO_DEMO BRINGUP_MOTOR_DEMO BRINGUP_AXIS_DEMO; do
+          for pair in "BRINGUP_ZERO_DEMO:bringup_zero" "BRINGUP_MOTOR_DEMO:bringup_motor" "BRINGUP_AXIS_DEMO:bringup_axis"; do
+            mode="${pair%%:*}"
+            out="${pair##*:}"
             cmake -B "build/${mode}" -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release -DCALIPER_APP_MODE="${mode}"
             cmake --build "build/${mode}" --parallel 2
+            test -f "build/${mode}/${out}.elf"
           done
 
       - name: Upload firmware

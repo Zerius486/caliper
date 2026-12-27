@@ -52,7 +52,7 @@ target_compile_options(FreeRTOS PRIVATE
     ${STM32_TARGET_FLAGS}
     -fdata-sections
     -ffunction-sections
-    $<$<CONFIG:Debug>:-O0 -g3>
+    $<$<CONFIG:Debug>:-Og -g3>
     $<$<CONFIG:Release>:-O2 -g0>
 )
 

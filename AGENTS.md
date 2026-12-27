@@ -22,5 +22,5 @@
 
 ## Verification & Git Conventions
 
-- After modifying `caliper/src/algorithm/`, `caliper/src/device/`, or `caliper/src/app/`, run host white-box tests via `./tests/host/run_host_test.sh tests/host/test_smoke.c caliper/src/app/app_protocol.c` (plus `-DREFEREE_MODE_RMUC=1`) and verify firmware builds via `stm32 gen && stm32 build && stm32 build -r`.
+- After modifying `caliper/src/algorithm/`, `caliper/src/device/`, or `caliper/src/app/`, run the full host white-box test suite via `./tests/host/run_all_tests.sh` (covers `RMUL` and `RMUC`) and verify firmware builds via `stm32 check && stm32 gen && stm32 build && stm32 build -r`.
 - Commit messages must use Chinese Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, `perf(scope): ...`).
