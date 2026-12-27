@@ -58,6 +58,7 @@ target_compile_options(FreeRTOS PRIVATE
 
 # Application, Device, Algorithm, BSP, and Board sources
 if(CALIPER_APP_MODE STREQUAL "BRINGUP_ZERO_DEMO")
+    set(CALIPER_OUTPUT_NAME "bringup_zero")
     set(CALIPER_SOURCES
         "board/board_main.c"
         "demos/bringup_zero/bringup_zero_demo.c"
@@ -71,6 +72,7 @@ if(CALIPER_APP_MODE STREQUAL "BRINGUP_ZERO_DEMO")
         "caliper/src/algorithm/alg_crc.c"
     )
 elseif(CALIPER_APP_MODE STREQUAL "BRINGUP_MOTOR_DEMO")
+    set(CALIPER_OUTPUT_NAME "bringup_motor")
     set(CALIPER_SOURCES
         "board/board_main.c"
         "demos/bringup_motor/bringup_motor_demo.c"
@@ -86,6 +88,7 @@ elseif(CALIPER_APP_MODE STREQUAL "BRINGUP_MOTOR_DEMO")
         "caliper/src/algorithm/alg_motion.c"
     )
 elseif(CALIPER_APP_MODE STREQUAL "BRINGUP_AXIS_DEMO")
+    set(CALIPER_OUTPUT_NAME "bringup_axis")
     set(CALIPER_SOURCES
         "board/board_main.c"
         "demos/bringup_axis/bringup_axis_demo.c"
@@ -102,6 +105,7 @@ elseif(CALIPER_APP_MODE STREQUAL "BRINGUP_AXIS_DEMO")
         "caliper/src/algorithm/alg_gravity_comp.c"
     )
 else()
+    set(CALIPER_OUTPUT_NAME "caliper")
     file(GLOB_RECURSE CALIPER_SOURCES CONFIGURE_DEPENDS
         "board/*.c"
         "caliper/src/bsp/*.c"
@@ -125,4 +129,4 @@ target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE
     FreeRTOS
 )
 
-stm32_configure_target(${CMAKE_PROJECT_NAME})
+stm32_configure_target(${CMAKE_PROJECT_NAME} OUTPUT_NAME "${CALIPER_OUTPUT_NAME}")

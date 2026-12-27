@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **零 `.ioc` / CubeMX 依赖**：由 [`stm32cube_cli`](https://github.com/Zerius486/stm32cube_cli) 读取 [stm32.toml](stm32.toml) 按需拉取官方 HAL/CMSIS（并通过 [stm32.lock](stm32.lock) 锁定精确版本）并在 `generated/` 生成时钟树、外设/DMA 初始化与链接脚本，仓库彻底移除庞大的 `Drivers/` 与 `USER CODE` 注释。
-- **D-Cache + DMA 硬件一致性保护**：`board_pre_init()` 在开启 I-Cache / D-Cache 前配置 MPU，将 `RAM_D2`（`0x30000000`, `32 KB`）设为 Non-Cacheable，同时屏蔽外部 FMC/OCTOSPI 推测访问以防 AXI 死锁；6 路串口（含 2 路 RS485 硬件 DE 流控、1 路 SBUS 仅接收）RX 全部采用 `DMA_CIRCULAR` 无 FIFO 环形接收。
+- **D-Cache + DMA 硬件一致性保护**：在 [stm32.toml](stm32.toml) 中通过 `[mpu.regions.*]` 与 `zero_init = true` 声明式配置 MPU 与 `NOLOAD` 段冷启动清零；`board_core_init()` 在开启 I-Cache / D-Cache 前自动执行 `board_mpu_init()` 与 `board_zero_noload_sections()`，将 `RAM_D2`（`0x30000000`, `32 KB`）设为 Non-Cacheable 并屏蔽外部 FMC/OCTOSPI 推测访问以防 AXI 死锁；6 路串口（含 2 路 RS485 硬件 DE 流控、1 路 SBUS 仅接收）RX 全部采用 `DMA_CIRCULAR` 无 FIFO 环形接收，仅纯原始 DMA 收发数组放入 `.dma_buffer`。
 - **分层模块化 C11 架构**：
   - `caliper/inc/bsp` & `caliper/src/bsp`：UART（DMA 环形收发 + 动态波特率）、SPI（BMI088）、FDCAN（1/2/3）、PWM、IWDG、环形流、耗时分析与临界区原语；
   - `caliper/inc/device` & `caliper/src/device`：DJI/DM/LK 电机、BMI088 IMU、DT7 遥控器与统一外设守护状态机 `PeripheralGuard`（断连/失能强制零输出）；
@@ -26,7 +26,7 @@ caliper/
 ├── CMakeLists.txt                   # 顶层构建（接入 generated/stm32_generated.cmake + FreeRTOS）
 ├── CMakePresets.json                # Debug / Release Ninja 预设
 ├── board/
-│   ├── board_main.c                 # board_pre_init() MPU 配置与 main() 内核启动
+│   ├── board_main.c                 # main() 内核启动（MPU 与 NOLOAD 清零由 stm32.toml 声明生成）
 │   ├── board_rtos.c                 # FreeRTOS 线程创建与溢出/分配失败钩子
 │   └── FreeRTOSConfig.h             # FreeRTOS 内核与 CMSIS-RTOS v2 配置
 ├── caliper/
@@ -44,10 +44,10 @@ caliper/
 ### 1. 环境准备
 
 - 编译工具链：`arm-none-eabi-gcc`、`cmake` (>= 3.22)、`ninja`
-- 代码生成与全流程 CLI：`stm32cube_cli`（>= `v1.0.0`）
+- 代码生成与全流程 CLI：`stm32cube_cli`（>= `v1.1.0`）
 
 ```bash
-uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v1.0.0
+uv tool install git+https://github.com/Zerius486/stm32cube_cli.git@v1.1.0
 stm32 doctor
 ```
 
@@ -62,9 +62,11 @@ stm32 gen
 stm32 build
 stm32 build -r
 
-# 3. 编译 RMUC 裁判系统协议变体
+# 3. 编译 RMUC 裁判系统协议变体与三套最小化 Bring-up Demo（独立输出名）
 cmake -B build/Release-RMUC -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release -DREFEREE_MODE=RMUC
 cmake --build build/Release-RMUC
+cmake -B build/BRINGUP_ZERO_DEMO -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release -DCALIPER_APP_MODE=BRINGUP_ZERO_DEMO
+cmake --build build/BRINGUP_ZERO_DEMO
 
 # 4. 查看 FLASH / AXISRAM / RAM_D2 / DTCM 占用与大符号
 stm32 size --top 15

@@ -27,6 +27,12 @@
 #ifndef BRINGUP_UART_HANDLE
 #define BRINGUP_UART_HANDLE huart7
 #endif
+#ifndef BRINGUP_BOARD_CAN_INIT
+#define BRINGUP_BOARD_CAN_INIT board_init_fdcan3
+#endif
+#ifndef BRINGUP_BOARD_UART_INIT
+#define BRINGUP_BOARD_UART_INIT board_init_uart7
+#endif
 #ifndef BRINGUP_BAUDRATE
 #define BRINGUP_BAUDRATE kSeriaDefaultBaudrate
 #endif
@@ -330,6 +336,14 @@ static void BringupZeroTask(void *argument)
                              (uint16_t)sizeof(frame));
     osDelay(kDemoLoopPeriodMs);
   }
+}
+
+void board_init(void)
+{
+  board_core_init();
+  board_gpio_init();
+  BRINGUP_BOARD_CAN_INIT();
+  BRINGUP_BOARD_UART_INIT();
 }
 
 void BoardRtosInit(void)

@@ -2,7 +2,7 @@
 
 ## 工程结构
 
-`stm32.toml` 由 `stm32cube_cli`（`stm32 gen`）在 `generated/` 生成 HAL 配置、外设/DMA 初始化与链接脚本，`board/` 负责 MPU 配置与 FreeRTOS 引导，`third_party/` 提供 FreeRTOS；Caliper 分为四层（`caliper/inc/` 与 `caliper/src/` 下对称组织 `bsp`、`device`、`algorithm`、`app`）：
+`stm32.toml` 由 `stm32cube_cli`（`stm32 gen`，`>= v1.1.0`）在 `generated/` 生成 HAL 配置、外设/DMA/MPU 初始化、`NOLOAD` 段冷启动清零与链接脚本（FreeRTOS 下默认 `_Min_Heap_Size = 0x0`）；`board/board_main.c` 负责调用 `board_init()` 并启动 FreeRTOS，`third_party/` 提供 FreeRTOS；Caliper 分为四层（`caliper/inc/` 与 `caliper/src/` 下对称组织 `bsp`、`device`、`algorithm`、`app`）：
 
 | 层 | 职责 |
 | --- | --- |
@@ -29,10 +29,11 @@ Device 使用 BSP 通信，也可组合算法；Application 组织设备和控�
 
 ### Cache 与 DMA 内存布局
 
-`board/board_main.c` 中的 `board_pre_init()` 在 `board_init()` 开启 `I-Cache` 与 `D-Cache` 前调用 `MPU_Config()`：
+`stm32.toml` 通过 `[mpu.regions.*]` 与 `[linker.sections.*]`（`zero_init = true`）声明式配置内存保护与冷启动清零，由 `generated/board_periph.c` 中的 `board_core_init()` 在开启 `I-Cache` 与 `D-Cache` 前自动调用 `board_mpu_init()` 与 `board_zero_noload_sections()`：
 
 - `RAM_D2`（`0x30000000`，`32 KB`）被 MPU 配置为 **Normal Non-Cacheable**（`MPU_TEX_LEVEL1`、`Shareable`）；外部 `0x60000000–0x9FFFFFFF` 区域设为 `NO_ACCESS` + `XN` 防止推测访问引发 AXI 总线死锁。
-- 由 `stm32.toml` 生成的 `generated/linker.ld` 将 `.dma_buffer (NOLOAD)` 放置于 `RAM_D2`，将 `.dtcmram (NOLOAD)` 放置于 0 等待周期的 `DTCM`（`0x20000000`，`128 KB`，如 `g_bmi088`）。**`bsp_uart` 与 `bsp_spi` 的控制元数据结构体（`g_uart_object` / `g_spi_object`）保留在 `.bss`（启动清零、可缓存），仅纯原始 DMA 收发数组置于 `.dma_buffer`（32 字节对齐）**。后续新增使用 DMA1/DMA2 的外设缓冲区时，务必只把纯原始缓冲区放入 `.dma_buffer` 段并按 32 字节对齐，切勿将控制元数据混入 `NOLOAD` 段（注意 `DMA1/DMA2` 不可访问 `DTCM`）。
+- 由 `stm32.toml` 生成的 `generated/linker.ld` 将 `.dma_buffer (NOLOAD)` 放置于 `RAM_D2`，将 `.dtcmram (NOLOAD)` 放置于 0 等待周期的 `DTCM`（`0x20000000`，`128 KB`，如 `g_bmi088`）；二者均开启 `zero_init = true`，确保冷启动清零并执行 `__DSB()`。**`bsp_uart` 与 `bsp_spi` 的控制元数据结构体（`g_uart_object` / `g_spi_object`）保留在 `.bss`（启动清零、可缓存），仅纯原始 DMA 收发数组置于 `.dma_buffer`（32 字节对齐）**。后续新增使用 DMA1/DMA2 的外设缓冲区时，务必只把纯原始缓冲区放入 `.dma_buffer` 段并按 32 字节对齐，切勿将控制元数据混入 `NOLOAD` 段（注意 `DMA1/DMA2` 不可访问 `DTCM`）。
+- 最小化 Bring-up Demo 覆写弱符号 `board_init()`，仅调用 `board_core_init()`、`board_gpio_init()` 与所需的单外设初始化接口（如 `board_init_fdcan3()`、`board_init_uart7()`），避免启用无关外设及其 DMA/NVIC 中断；`CMakeLists.txt` 通过 `OUTPUT_NAME` 为各 Demo 生成独立产物名（`bringup_zero.elf` / `bringup_motor.elf` / `bringup_axis.elf`）。
 
 ### 外设使能与守护
 

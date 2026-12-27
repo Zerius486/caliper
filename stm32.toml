@@ -23,16 +23,46 @@ primary_ram = "AXISRAM"
 origin = 0x30000000
 size = 32768
 kind = "ram"
+cacheable = false
 
 [linker.sections.dma_buffer]
 region = "RAM_D2"
 align = 32
 noload = true
+zero_init = true
 
 [linker.sections.dtcmram]
 region = "DTCM"
 align = 4
 noload = true
+zero_init = true
+
+[mpu.regions.ram_d2]
+origin = 0x30000000
+size = 0x8000
+cacheable = false
+bufferable = false
+shareable = true
+exec = false
+access = "full"
+
+[mpu.regions.ext_fmc_block]
+origin = 0x60000000
+size = 0x20000000
+cacheable = false
+bufferable = false
+shareable = false
+exec = false
+access = "none"
+
+[mpu.regions.ext_octospi_block]
+origin = 0x80000000
+size = 0x20000000
+cacheable = false
+bufferable = false
+shareable = false
+exec = false
+access = "none"
 
 [peripherals.gpio.key__input]
 pin = "PA15"
@@ -269,7 +299,6 @@ irq = true
 preset = "Debug"
 extra_cflags = ["-fstack-usage"]
 use_printf_float = false
-heap_size = 0x400
 stack_size = 0x1000
 
 [flash]
