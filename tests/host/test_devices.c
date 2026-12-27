@@ -269,6 +269,111 @@ static void TestDmMotors(void)
   assert(dm.guard.state == kPeripheralStateDisabled);
   assert(!PeripheralIsEnabled(&dm.guard));
 
+  /* Error codes 0x02, 0x03, 0x05, 0x07 (identification & encoder errors) must trigger Fault */
+  const uint8_t enc_errs[] = {0x02U, 0x03U, 0x05U, 0x07U};
+  assert(!DmMotorErrorIsFault(0x00U));
+  assert(!DmMotorErrorIsFault(0x01U));
+  for (size_t i = 0U; i < sizeof(enc_errs) / sizeof(enc_errs[0]); ++i)
+  {
+    assert(DmMotorErrorIsFault(enc_errs[i]));
+    HostAdvanceTick(2U);
+    BuildDmRxFrame(1U, enc_errs[i], 3.0f, 10.0f, 8.0f, 12.5f, 45.0f, 54.0f, rx);
+    DmMotorUpdate(&dm, rx);
+    assert(PeripheralIsFault(&dm.guard));
+    DmMotorSnapshot snap_err;
+    assert(DmMotorGetSnapshot(&dm, &snap_err));
+    assert(snap_err.error_code == enc_errs[i]);
+    DmMotorPackEnable(&dm, tx);
+    assert(tx[7] == (uint8_t)kDmMotorCommandDisable);
+    HostAdvanceTick(2U);
+    BuildDmRxFrame(1U, 0x00U, 0.0f, 0.0f, 0.0f, 12.5f, 45.0f, 54.0f, rx);
+    DmMotorUpdate(&dm, rx);
+    assert(dm.guard.state == kPeripheralStateDisabled);
+  }
+
+  /* Rounding at 0.0f must yield exact midpoints 0x8000 (16-bit) and 0x800 (12-bit) */
+  DmMotor dm_zero;
+  DmMotorInit(&dm_zero, kDmMotorTypeJ4310, kDmMotorModeMit, 2U, 0x12U);
+  BuildDmRxFrame(2U, 0x00U, 0.0f, 0.0f, 0.0f, 12.5f, 30.0f, 10.0f, rx);
+  DmMotorUpdate(&dm_zero, rx);
+  DmMotorPackEnable(&dm_zero, tx);
+  dm_zero.state.kp = 0.0f;
+  dm_zero.state.kd = 0.0f;
+  DmMotorSetMitTarget(&dm_zero, 0.0f, 0.0f, 0.0f);
+  DmMotorPackMit(&dm_zero, tx);
+  uint16_t z_pos = (uint16_t)(((uint16_t)tx[0] << 8) | tx[1]);
+  uint16_t z_vel = (uint16_t)(((uint16_t)tx[2] << 4) | (tx[3] >> 4));
+  uint16_t z_trq = (uint16_t)(((uint16_t)(tx[6] & 0x0FU) << 8) | tx[7]);
+  assert(z_pos == 0x8000U);
+  assert(z_vel == 0x800U);
+  assert(z_trq == 0x800U);
+
+  /* DmMotorServiceStep clears has_enable_tx on Fault / Offline / Disable for immediate re-enable */
+  DmMotorServiceConfig svc_cfg;
+  DmMotorServiceTracker tracker;
+  DmMotorServiceConfigInit(&svc_cfg);
+  DmMotorServiceReset(&tracker);
+  uint32_t tx_id = 0U;
+  bool should_tx = false;
+
+  DmMotorPackDisable(&dm_zero, tx);
+  HostAdvanceTick(1U);
+  assert(!DmMotorServiceStep(&dm_zero, &tracker, &svc_cfg, true, false, 0.0f,
+                             0.0f, 0.0f, 0.0f, 0.0f, HAL_GetTick(), &tx_id, tx,
+                             &should_tx));
+  assert(should_tx && tx_id == 0x002U && tx[7] == (uint8_t)kDmMotorCommandEnable);
+  assert(tracker.has_enable_tx);
+
+  /* Within retry window while still Disabled, second call is throttled */
+  DmMotorPackDisable(&dm_zero, tx);
+  HostAdvanceTick(1U);
+  (void)DmMotorServiceStep(&dm_zero, &tracker, &svc_cfg, true, false, 0.0f,
+                           0.0f, 0.0f, 0.0f, 0.0f, HAL_GetTick(), &tx_id, tx,
+                           &should_tx);
+  assert(!should_tx);
+
+  /* Fault clears has_enable_tx so immediate re-enable fires on next Disabled tick */
+  BuildDmRxFrame(2U, 0x05U, 0.0f, 0.0f, 0.0f, 12.5f, 30.0f, 10.0f, rx);
+  DmMotorUpdate(&dm_zero, rx);
+  HostAdvanceTick(1U);
+  (void)DmMotorServiceStep(&dm_zero, &tracker, &svc_cfg, true, true, 0.0f,
+                           0.0f, 0.0f, 0.0f, 0.0f, HAL_GetTick(), &tx_id, tx,
+                           &should_tx);
+  assert(should_tx && tx[7] == (uint8_t)kDmMotorCommandClearError);
+  assert(!tracker.has_enable_tx);
+
+  BuildDmRxFrame(2U, 0x00U, 0.0f, 0.0f, 0.0f, 12.5f, 30.0f, 10.0f, rx);
+  DmMotorUpdate(&dm_zero, rx);
+  HostAdvanceTick(1U);
+  (void)DmMotorServiceStep(&dm_zero, &tracker, &svc_cfg, true, false, 0.0f,
+                           0.0f, 0.0f, 0.0f, 0.0f, HAL_GetTick(), &tx_id, tx,
+                           &should_tx);
+  assert(should_tx && tx[7] == (uint8_t)kDmMotorCommandEnable);
+
+  /* Disable clears has_enable_tx immediately */
+  DmMotorPackDisable(&dm_zero, tx);
+  HostAdvanceTick(1U);
+  (void)DmMotorServiceStep(&dm_zero, &tracker, &svc_cfg, false, false, 0.0f,
+                           0.0f, 0.0f, 0.0f, 0.0f, HAL_GetTick(), &tx_id, tx,
+                           &should_tx);
+  assert(should_tx && tx[7] == (uint8_t)kDmMotorCommandDisable);
+  assert(!tracker.has_enable_tx);
+
+  /* Offline clears has_enable_tx immediately */
+  HostAdvanceTick(1U);
+  (void)DmMotorServiceStep(&dm_zero, &tracker, &svc_cfg, true, false, 0.0f,
+                           0.0f, 0.0f, 0.0f, 0.0f, HAL_GetTick(), &tx_id, tx,
+                           &should_tx);
+  assert(tracker.has_enable_tx);
+  HostAdvanceTick(100U);
+  PeripheralGuardUpdate(&dm_zero.guard, HAL_GetTick());
+  assert(dm_zero.guard.state == kPeripheralStateOffline);
+  (void)DmMotorServiceStep(&dm_zero, &tracker, &svc_cfg, true, false, 0.0f,
+                           0.0f, 0.0f, 0.0f, 0.0f, HAL_GetTick(), &tx_id, tx,
+                           &should_tx);
+  assert(should_tx && tx[7] == (uint8_t)kDmMotorCommandDisable);
+  assert(!tracker.has_enable_tx);
+
   /* Other special commands */
   DmMotorPackClearError(&dm, tx);
   assert(tx[7] == (uint8_t)kDmMotorCommandClearError);

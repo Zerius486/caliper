@@ -5,9 +5,11 @@
 #include <string.h>
 
 #include "alg_conversion.h"
+#include "alg_crc.h"
 #include "alg_dob.h"
 #include "alg_euler.h"
 #include "alg_feedforward.h"
+#include "alg_gravity_comp.h"
 #include "alg_imu_ekf.h"
 #include "alg_imu_eskf.h"
 #include "alg_kf.h"
@@ -55,24 +57,60 @@ static void TestPidAndTd(void)
   assert(NearF(out_db, 0.0f, 1e-6f));
   PidReset(&pid);
 
-  /* Large error (> integral_separate_threshold=2.0) clamps output and skips integration */
+  /* Large error (> integral_separate_threshold=2.0) clamps output, sets is_saturated, and skips integration */
   float out_sat = PidCalculate(&pid, 10.0f, 0.0f);
   assert(NearF(out_sat, 5.0f, 1e-5f));
+  assert(pid.is_saturated);
+  assert(pid.raw_output > 5.0f);
   assert(NearF(pid.error_sum, 0.0f, 1e-6f));
 
   /* Moderate error integrates and respects output tracking */
   float out_mid = PidCalculate(&pid, 1.0f, 0.0f);
   assert(out_mid > 2.0f);
+  assert(!pid.is_saturated);
   assert(pid.error_sum > 0.0f);
   PidTrackOutput(&pid, -0.5f, 100.0f);
 
   assert(PidSetGains(&pid, 3.0f, 0.5f, 0.1f));
   assert(!PidSetGains(&pid, NAN, 0.0f, 0.0f));
   assert(NearF(PidCalculate(&pid, NAN, 0.0f), 0.0f, 1e-6f));
+  assert(!pid.is_saturated);
+
+  /* integral_max is integral output magnitude limit (independent of ki) and preserved across ki: 2 -> 0 -> 4 */
+  PidConfig ilim_cfg = {
+      .kp = 0.0f,
+      .ki = 10.0f,
+      .kd = 0.0f,
+      .sampling_time = 0.05f,
+      .is_antiwindup_enabled = true,
+      .output_max = 20.0f,
+      .integral_max = 2.0f,
+  };
+  PidObject pid_ilim;
+  PidInit(&pid_ilim, &ilim_cfg);
+  for (int i = 0; i < 20; ++i)
+  {
+    (void)PidCalculate(&pid_ilim, 1.0f, 0.0f);
+  }
+  assert(NearF(pid_ilim.ki * pid_ilim.error_sum, 2.0f, 1e-4f));
+  assert(NearF(pid_ilim.output, 2.0f, 1e-4f));
+  assert(PidSetGains(&pid_ilim, 1.0f, 2.0f, 0.0f));
+  assert(NearF(pid_ilim.integral_max, 2.0f, 1e-6f));
+  assert(PidSetGains(&pid_ilim, 1.0f, 0.0f, 0.0f));
+  assert(NearF(pid_ilim.error_sum, 0.0f, 1e-6f));
+  assert(NearF(pid_ilim.integral_max, 2.0f, 1e-6f));
+  assert(PidSetGains(&pid_ilim, 1.0f, 4.0f, 0.0f));
+  assert(NearF(pid_ilim.integral_max, 2.0f, 1e-6f));
+
+  /* PidTrackOutput respects integral output bound */
+  PidTrackOutput(&pid_ilim, 100.0f, 100.0f);
+  assert(NearF(pid_ilim.ki * pid_ilim.error_sum, 2.0f, 1e-4f));
 
   PidReset(&pid);
   assert(NearF(pid.error_sum, 0.0f, 1e-6f));
   assert(NearF(pid.output, 0.0f, 1e-6f));
+  assert(NearF(pid.raw_output, 0.0f, 1e-6f));
+  assert(!pid.is_saturated);
 
   /* Nonlinear TD step convergence */
   TdNlObject td_nl;
@@ -405,6 +443,47 @@ static void TestPowerControl(void)
   float b_low = PowerBudgetUpdate(&ctrl, 80.0f, 5.0f, false, 0.0f, false, 120U);
   assert(b_low < 80.0f);
 
+  /* Optional supercap: RefereeOnly & UpdateEx(NULL) never activate supercap */
+  float b_ref_only = PowerBudgetUpdateRefereeOnly(&ctrl, 80.0f, 60.0f);
+  assert(!ctrl.supercap_active);
+  float b_ex_null = PowerBudgetUpdateEx(&ctrl, 80.0f, 60.0f, NULL);
+  assert(!ctrl.supercap_active);
+  assert(NearF(b_ref_only, b_ex_null, 1e-5f));
+
+  /* Heterogeneous multi-level priority allocation across supply & command domains */
+  PowerMotorModel dm_model = {
+      .copper_loss = 0.5f,
+      .torque_constant = 1.0f,
+      .iron_loss = 0.01f,
+      .idle_loss = 1.0f,
+  };
+  PowerMotorModel wheel_model = {
+      .copper_loss = 0.2f,
+      .torque_constant = 0.3f,
+      .iron_loss = 0.002f,
+      .idle_loss = 1.0f,
+  };
+  PowerChannelInput channels[7] = {
+      {dm_model, 3.0f, 2.0f, 1.0f, kPowerSupplyChassis24V, kPowerCommandTorque, 0U}, /* Yaw */
+      {dm_model, 2.0f, 1.0f, 1.0f, kPowerSupplyChassis24V, kPowerCommandTorque, 0U}, /* Dial */
+      {wheel_model, 10.0f, 10.0f, 1.0f, kPowerSupplyChassis24V, kPowerCommandCurrent, 1U},
+      {wheel_model, 10.0f, 10.0f, 1.0f, kPowerSupplyChassis24V, kPowerCommandCurrent, 1U},
+      {wheel_model, 10.0f, 10.0f, 1.0f, kPowerSupplyChassis24V, kPowerCommandCurrent, 1U},
+      {wheel_model, 10.0f, 10.0f, 1.0f, kPowerSupplyChassis24V, kPowerCommandCurrent, 1U},
+      {dm_model, 4.0f, 0.5f, 1.0f, kPowerSupplyGimbal24V, kPowerCommandTorque, 0U}, /* Pitch */
+  };
+  PowerMultiAllocResult multi_res;
+  assert(PowerAllocateByDomain(channels, 7U, kPowerSupplyChassis24V, 80.0f,
+                               NULL, NULL, &multi_res));
+  /* Priority 0 Yaw & Dial on Chassis24V fit inside 80 W untouched */
+  assert(NearF(multi_res.allocated_commands[0], 3.0f, 1e-4f));
+  assert(NearF(multi_res.allocated_commands[1], 2.0f, 1e-4f));
+  /* Priority 1 wheels are scaled down so total Chassis24V power stays <= 80 W */
+  assert(multi_res.allocated_commands[2] < 10.0f);
+  assert(multi_res.domain_total_power <= 80.0f + 1e-2f);
+  /* Gimbal24V Pitch passes through untouched */
+  assert(NearF(multi_res.allocated_commands[6], 4.0f, 1e-5f));
+
   /* PowerAllocate: proportional & KKT weighted */
   PowerMotorModel models[4];
   for (int i = 0; i < 4; ++i)
@@ -726,6 +805,93 @@ static void TestMatrix(void)
   }
 }
 
+static float CustomSpringAdd(float angle_rad, void *ctx)
+{
+  float scale = *(const float *)ctx;
+  return scale * sinf(angle_rad);
+}
+
+static void TestGravityCompAndCrcModbus(void)
+{
+  GravityCompConfig cfg;
+  GravityCompConfigInit(&cfg);
+  cfg.kg_gravity = 2.0f;
+  cfg.com_phase_rad = 0.3f;
+
+  /* 2D vs 3D equivalence with CoM phase offset */
+  float theta = -0.25f;
+  GravityCompOutput o2 = GravityCompCalculate(&cfg, theta);
+  assert(NearF(o2.gravity_torque, 2.0f * cosf(theta + 0.3f), 1e-5f));
+  GravityCompOutput o3 =
+      GravityCompCalculate3D(&cfg, theta, sinf(theta), cosf(theta));
+  assert(NearF(o3.gravity_torque, o2.gravity_torque, 1e-5f));
+
+  /* Linear torsion spring */
+  cfg.spring_mode = kSpringCompLinearTorsion;
+  cfg.spring_eq_angle_rad = 0.1f;
+  cfg.spring_tau0 = 0.2f;
+  cfg.spring_k1 = 1.5f;
+  GravityCompOutput olin = GravityCompCalculate(&cfg, 0.5f);
+  assert(NearF(olin.spring_torque, 0.2f + 1.5f * 0.4f, 1e-5f));
+
+  /* Polynomial spring */
+  cfg.spring_mode = kSpringCompPolynomial;
+  cfg.spring_k2 = -0.5f;
+  cfg.spring_k3 = 0.25f;
+  GravityCompOutput opoly = GravityCompCalculate(&cfg, 0.5f);
+  float d = 0.4f;
+  assert(NearF(opoly.spring_torque, 0.2f + 1.5f * d - 0.5f * d * d + 0.25f * d * d * d, 1e-5f));
+
+  /* Linkage spring with tension_only clamp */
+  GravityCompConfig lcfg;
+  GravityCompConfigInit(&lcfg);
+  lcfg.enable_gravity = false;
+  lcfg.spring_mode = kSpringCompLinkage;
+  lcfg.linkage_r1 = 0.10f;
+  lcfg.linkage_r2 = 0.12f;
+  lcfg.linkage_angle_offset = 0.8f;
+  lcfg.linkage_rest_length = 0.08f;
+  lcfg.linkage_stiffness = 500.0f;
+  lcfg.linkage_preload = 0.0f;
+  lcfg.linkage_torque_sign = 1.0f;
+  lcfg.linkage_tension_only = true;
+  GravityCompOutput olink = GravityCompCalculate(&lcfg, 0.2f);
+  assert(olink.spring_torque > 0.0f && isfinite(olink.spring_torque));
+
+  /* Lookup table interpolation & endpoint clamping */
+  const float lut_x[3] = {-1.0f, 0.0f, 1.0f};
+  const float lut_y[3] = {-2.0f, 0.5f, 3.0f};
+  GravityCompConfig tcfg;
+  GravityCompConfigInit(&tcfg);
+  tcfg.enable_gravity = false;
+  tcfg.spring_mode = kSpringCompLookupTable;
+  tcfg.lut_angles = lut_x;
+  tcfg.lut_torques = lut_y;
+  tcfg.lut_count = 3U;
+  assert(NearF(GravityCompCalculate(&tcfg, -2.0f).spring_torque, -2.0f, 1e-5f));
+  assert(NearF(GravityCompCalculate(&tcfg, 0.5f).spring_torque, 1.75f, 1e-5f));
+  assert(NearF(GravityCompCalculate(&tcfg, 2.0f).spring_torque, 3.0f, 1e-5f));
+
+  /* Custom spring callback + symmetric output clamp */
+  float scale = 0.5f;
+  tcfg.custom_spring_fn = CustomSpringAdd;
+  tcfg.custom_spring_ctx = &scale;
+  tcfg.output_limit = 1.0f;
+  GravityCompOutput ocl = GravityCompCalculate(&tcfg, 1.0f);
+  assert(NearF(ocl.total_torque, 1.0f, 1e-5f));
+
+  /* Standard CRC16-Modbus vector: "123456789" -> 0x4B37 */
+  const uint8_t vec[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+  assert(GetCrc16Modbus(vec, 9U) == 0x4B37U);
+  uint8_t frame[11];
+  memcpy(frame, vec, 9U);
+  frame[9] = 0x37U;
+  frame[10] = 0x4BU;
+  assert(CheckCrc16Modbus(frame, 11U));
+  frame[3] ^= 0x01U;
+  assert(!CheckCrc16Modbus(frame, 11U));
+}
+
 int main(void)
 {
   TestPidAndTd();
@@ -736,5 +902,6 @@ int main(void)
   TestChassisKineticsAndMotion();
   TestPowerControl();
   TestSysidAndPrediction();
+  TestGravityCompAndCrcModbus();
   return 0;
 }

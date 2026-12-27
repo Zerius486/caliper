@@ -32,7 +32,7 @@ Device 使用 BSP 通信，也可组合算法；Application 组织设备和控�
 `board/board_main.c` 中的 `board_pre_init()` 在 `board_init()` 开启 `I-Cache` 与 `D-Cache` 前调用 `MPU_Config()`：
 
 - `RAM_D2`（`0x30000000`，`32 KB`）被 MPU 配置为 **Normal Non-Cacheable**（`MPU_TEX_LEVEL1`、`Shareable`）；外部 `0x60000000–0x9FFFFFFF` 区域设为 `NO_ACCESS` + `XN` 防止推测访问引发 AXI 总线死锁。
-- 由 `stm32.toml` 生成的 `generated/linker.ld` 将 `.dma_buffer (NOLOAD)` 放置于 `RAM_D2`，将 `.dtcmram (NOLOAD)` 放置于 0 等待周期的 `DTCM`（`0x20000000`，`128 KB`，如 `g_bmi088`）。后续新增使用 DMA1/DMA2 的外设缓冲区时，应统一放入 `.dma_buffer` 段并按 32 字节对齐（注意 `DMA1/DMA2` 不可访问 `DTCM`）。
+- 由 `stm32.toml` 生成的 `generated/linker.ld` 将 `.dma_buffer (NOLOAD)` 放置于 `RAM_D2`，将 `.dtcmram (NOLOAD)` 放置于 0 等待周期的 `DTCM`（`0x20000000`，`128 KB`，如 `g_bmi088`）。**`bsp_uart` 与 `bsp_spi` 的控制元数据结构体（`g_uart_object` / `g_spi_object`）保留在 `.bss`（启动清零、可缓存），仅纯原始 DMA 收发数组置于 `.dma_buffer`（32 字节对齐）**。后续新增使用 DMA1/DMA2 的外设缓冲区时，务必只把纯原始缓冲区放入 `.dma_buffer` 段并按 32 字节对齐，切勿将控制元数据混入 `NOLOAD` 段（注意 `DMA1/DMA2` 不可访问 `DTCM`）。
 
 ### 外设使能与守护
 
@@ -66,7 +66,7 @@ DmMotorPackMit(&motor, tx_data);
 // 使用 DmMotorTxId(&motor) 发送
 ```
 
-`DmMotorUpdate()` 按达妙反馈高 4 位解析 `error_code`（`0` 失能、`1` 使能、`>= 0x08` 为硬件故障）；四个模式打包函数在未使能、离线或故障状态下均输出安全零值。
+`DmMotorUpdate()` 按达妙反馈高 4 位解析 `error_code`（仅 `0x00` 失能、`0x01` 使能为正常态；`0x02`–`0x07` 识别/编码器错误及 `>= 0x08` 硬件故障均通过 `DmMotorErrorIsFault()` 触发 `PeripheralGuardTriggerFault()`）。`DmMotorFloatToUint()` 采用四舍五入量化（`0.0f` 精确映射至中点 `0x8000` / `0x800`）。四个模式打包函数在未使能、离线或故障状态下均输出安全零值。通用单电机服务状态机可复用 `DmMotorServiceStep()`（在 Fault / Offline / Disable 分支均清零 `has_enable_tx`，避免恢复时白等重试周期）。
 
 J8009P 的协议量程预设为位置 ±12.5 rad、速度 ±45 rad/s、力矩 ±54 Nm。接入前用达妙调试助手读取电机的 PMAX、VMAX、TMAX；若不同，在初始化后修改 `motor.limits.position_max`、`velocity_max`、`torque_max`，三者必须为正。命令编码与所有模式的反馈解码共用这组量程。协议量程不等于额定或峰值力矩，实际输出限幅由应用按电机规格与机构要求设置。
 
@@ -99,7 +99,7 @@ void ShootTaskLoop(void);
 → 电流限幅/功率分配 → 发送 → 执行量跟踪
 ```
 
-控制器与滤波器通过 C 对象和函数自由组合。目标、反馈和限幅需对应同一坐标与单位。PID 的 `output_max` 必须为正；`integral_max` 限制误差积分，积分输出预算为 $K_i\cdot\text{integral\_max}$。
+控制器与滤波器通过 C 对象和函数自由组合。目标、反馈和限幅需对应同一坐标与单位。PID 的 `output_max` 必须为正；`integral_max` 为积分输出幅值上限（与 `output` 同量纲，不随 `ki` 变化），限幅饱和状态可直接读取 `pid.is_saturated` 与 `pid.raw_output`。
 
 ### 舵轮驱动速度修正
 
@@ -131,7 +131,7 @@ SteerSpeedCorrect(&chassis.state, angle, angle_scale, drive_speed);
 
 现有视觉协议使用 `AB` 帧头、CRC16 和流缓存；`AppConfigInit()` 默认调用 `VisionProtocolInit()` 注册视觉 `PeripheralGuard`（非关键外设，`200 ms` 超时离线自动清零 `mode` 防止卡死自动开火）。`VisionProtocolRxCallback()` 需要绑定到视觉 UART 接收入口，业务任务通过 `VisionProtocolGetCommand()` 读取经有效性与原子快照保护的指令。发送通过 `VisionProtocolTransmitGimbalState()`，串口取自 `g_app_communication_config.vision_huart`。默认业务尚未执行这些绑定或周期发送。
 
-可使用 `bsp_stream.h` 处理分包/粘包，使用 `alg_crc.h` 校验。板间消息、调试观测和整定命令均由应用按需求定义。
+可使用 `bsp_stream.h` 处理分包/粘包，使用 `alg_crc.h` 校验。板间消息、调试观测和整定命令均由应用按需求定义。轻量台架调试可复用不依赖 `RobotSystem` 的 `app_seria_link.h/.c`（`AA 55` + 小端载荷 + `CRC16-Modbus LE`），并通过 `-DCALIPER_APP_MODE=BRINGUP_ZERO_DEMO|BRINGUP_MOTOR_DEMO|BRINGUP_AXIS_DEMO` 直接构建三套标准 Bring-up Demo（默认必带 `dm_err_code` 与 `TRQ_SAT` 通道）。
 
 裁判系统协议已按 **RoboMaster 2027 通信协议 V1.0.0** 适配（`0x0001`–`0x0311`，移除了已废弃的 `0x0102`、`0x0205`），通过 `RefereePackFrame()` 打包，或通过 `RefereeSend()` 打包并提交 UART DMA 发送。`RefereeSend()` 返回 `true` 表示已提交，不表示传输已完成；串口忙或提交失败时返回 `false`，后续发送时机由应用安排。高优先级控制任务读取裁判系统数据时应使用 `RefereeGet*()` 原子快照接口（如 `RefereeGetPowerHeat()`、`RefereeGetRobotState()`、`RefereeGetShootData()`、`RefereeGetInteractiveData()`），避免被 `Manager`（`osPriorityBelowNormal`）写入打断撕裂。默认按高校联盟赛（`RMUL`）编译，可通过 `cmake --preset Debug -DREFEREE_MODE=RMUC` 切换为高校超级对抗赛（`RMUC`），两套模式的差异（如 `0x0101`/`0x0209` 位域及飞镖/雷达专属命令）由 `REFEREE_MODE_RMUL` / `REFEREE_MODE_RMUC` 编译期隔离。
 

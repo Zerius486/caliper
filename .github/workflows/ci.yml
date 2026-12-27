@@ -40,11 +40,15 @@ jobs:
           stm32 build --preset ${{ matrix.preset }}
           stm32 size --preset ${{ matrix.preset }} --top 10
 
-      - name: Build RMUC variant
+      - name: Build RMUC variant and bring-up demos
         if: matrix.preset == 'Release'
         run: |
           cmake -B build/Release-RMUC -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release -DREFEREE_MODE=RMUC
           cmake --build build/Release-RMUC --parallel 2
+          for mode in BRINGUP_ZERO_DEMO BRINGUP_MOTOR_DEMO BRINGUP_AXIS_DEMO; do
+            cmake -B "build/${mode}" -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake -DCMAKE_BUILD_TYPE=Release -DCALIPER_APP_MODE="${mode}"
+            cmake --build "build/${mode}" --parallel 2
+          done
 
       - name: Upload firmware
         uses: actions/upload-artifact@v6

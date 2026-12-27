@@ -6,7 +6,8 @@
 
 | 模块 | 用途 | 接口或配置 |
 | --- | --- | --- |
-| `alg_pid` | 并联 PID，支持梯形积分、微分先行、参考差分前馈、条件积分、死区与限幅 | `PidInit/Calculate/Reset`；`PidSetGains` 改参，`PidTrackOutput` 跟踪外部限幅 |
+| `alg_pid` | 并联 PID，支持梯形积分、微分先行、参考差分前馈、条件积分、死区、限幅与饱和标志 `is_saturated` | `PidInit/Calculate/Reset`；`PidSetGains` 改参（不漂移 `integral_max`），`PidTrackOutput` 跟踪外部限幅 |
+| `alg_gravity_comp` | 含质心相位偏角 $\phi_{\mathrm{CoM}}$ 的 2D/3D 重力补偿与非线性弹簧/扭簧/连杆/查表补偿 | `GravityCompConfigInit/Calculate/Calculate3D` |
 | `alg_ladrc` | 1 阶 / 2 阶 ZOH 离散线性自抗扰控制（LESO + LSEF），区分参考加速度前馈与扰动抵消前馈 | `LadrcInit/Calculate/CalculateFull/Reset`；仅配 $(\omega_0,\omega_c,b_0)$，`LadrcSetPeriodMs` 更新离散步长 $h$，`LadrcTrackTotalOutput` 自动扣除扰动前馈 |
 | `alg_dob` | 一阶 Q 滤波扰动观测器，输出补偿电流 | `DobInit/Update/Reset`；输入实际电流与转子速度 |
 | `alg_td_nl` | 含 Fhan 分段函数的非线性跟踪微分器 | `r` 为跟踪加速度上限，滤波时间 $h\geq\Delta t$ |
@@ -14,7 +15,7 @@
 | `alg_median` | 固定 5 点中值滤波 | 抑制孤立尖峰 |
 | `alg_notch` | 二阶陷波 | 中心频率 `f0`、品质因数 `Q`、采样率 `fs` |
 
-PID 的 `output_max` 必须为正；`integral_max` 限制误差积分。当 $K_i>0$ 且积分输出预算为 $I_{\max}$ 时，设置为 $I_{\max}/K_i$。外部电流限幅或功率分配后，用 `PidTrackOutput()` 反馈“最终执行量减限幅前总请求”的差值。
+PID 的 `output_max` 必须为正；`integral_max` 统一定义为**积分输出幅值上限**（与 `output` 同量纲，不随 `ki` 变化）。当 `PidCalculate()` 发生输出限幅时，`pid.is_saturated` 置为 `true`，`pid.raw_output` 保留死区后、限幅前的值。在线调节 `ki`（含 `0` 与非零互切）时，`PidSetGains()` 保持原有 `integral_max` 不变。外部电流限幅或功率分配后，用 `PidTrackOutput()` 反馈“最终执行量减限幅前总请求”的差值。
 
 `alg_ladrc` 采用**零阶保持（ZOH）当前线性扩张状态观测器（LESO）+ 离散状态反馈（LSEF）**，令 $\alpha = 1 - e^{-\omega_0 h}$、$\delta = 1 - e^{-\omega_c h}$，即使 $\omega_0 h$ 较大时也无前向欧拉发散风险：
 
@@ -80,7 +81,7 @@ $$
 | `LeverArmCompensatorInit/Reset/SetArm/Update` | IMU 刚体杆臂效应（切向/向心/科里奥利及相对加速度）补偿至质心 |
 | `ChassisSpeedKfConfigInit/Init/Reset/Update` | 3 状态 $[v,a,b_a]$ 轮速/惯导融合滤波器，支持打滑/腾空高方差降权 |
 | `ChassisSpeedKf2DInit/Reset/Update` | 2D 平面速度估计，显式补偿小陀螺旋转科里奥利耦合 $\pm\omega_z v_{y/x}$ |
-| `alg_power` | 裁判缓冲能量+超电连续预算（`PowerBudget*`）、Active-Set KKT/保方向比例功率分配（`PowerAllocate`）与归一化四参数在线 RLS 辨识（`PowerSysid*`）；驱动+制动混象限下利用截断总功率凸性执行全轮统一缩放 |
+| `alg_power` | 裁判缓冲能量预算（超电可选：`PowerBudgetUpdateRefereeOnly` / `PowerBudgetUpdateEx`）、Active-Set KKT/保方向比例功率分配（`PowerAllocate`）、供电域异构多级优先级分配（`PowerAllocateByDomain`，混编电流域与力矩域）与归一化四参数在线 RLS 辨识（`PowerSysid*`） |
 
 五次轨迹不求解额外的速度、加速度或 jerk 约束；协调器限制规划目标，轮胎附着需由实车评价。
 
@@ -125,7 +126,7 @@ $$
 | 模块 | 功能 |
 | --- | --- |
 | `alg_conversion` | 转速、角度、弧度、编码器转换及通用标量数学内联工具 |
-| `alg_crc` | CRC8、CRC16 计算与校验 |
+| `alg_crc` | CRC8、CRC16（裁判协议）与 CRC16-Modbus（`GetCrc16Modbus` / `CheckCrc16Modbus`，对齐 `seria`） |
 
 ## 控制链组合
 
