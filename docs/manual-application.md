@@ -81,7 +81,7 @@ DmMotorPackMit(&motor, tx_data);
 
 接入实机前务必使用达妙调试助手读取电机端 `PMAX`、`VMAX`、`TMAX` 寄存器（尤其是 `DM4340` 48V、`DM6248P` 与 `DM10010L`）；若与预设不同，请调用 `DmMotorSetLimits(&motor, &limits)` 原子更新（三项均须有限且 `> 0`，修改 `position_max` 时会自动重置多圈展开状态）。命令编码与所有模式的反馈解码共用这组量程。协议量程不等于额定或峰值力矩，实际输出限幅由应用按电机规格与机构要求设置。
 
-反馈和目标使用输出轴侧的 rad、rad/s、Nm，不再重复换算电机内部减速比。原有无型号参数的 `DmMotorTorqueToCurrentUnits()`、`DmMotorCurrentUnitsToTorque()` 保留 J4310 的换算含义；其余型号及 MIT 控制直接填写 `given_torque`。
+反馈和目标使用输出轴侧的 rad、rad/s、Nm，不再重复换算电机内部减速比。原有无型号参数的 `DmMotorTorqueToCurrentUnits()`、`DmMotorCurrentUnitsToTorque()` 保留 J4310 兼容；跨型号力位混控限流换算请使用 `DmMotorTorqueToCurrentUnitsFor()` / `DmMotorCurrentUnitsToTorqueFor()`（按 `motor->limits.torque_max` 线性缩放）；MIT 控制直接填写 `given_torque`。
 
 帧格式依据达妙官方公开协议及 [DM-J8009P-2EC V1.0 手册](https://github.com/enactic/damiao/blob/main/website/i18n/en/docusaurus-plugin-content-docs/current/products/hardware/dm-j8009p-2ec-v1.0.mdx)，量程可由电机端配置，需与实机一致。力位混控模式是否可用取决于电机固件版本。
 

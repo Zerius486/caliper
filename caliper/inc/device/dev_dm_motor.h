@@ -182,9 +182,12 @@ typedef struct
 } DmMotorSnapshot;
 
 // API函数声明
-// 以下两个单位值换算接口仅用于J4310，MIT控制直接使用Nm。
+// 以下两个无对象参数的单位值换算接口仅保留 J4310 兼容；跨型号请使用 *For 版本。
 float DmMotorTorqueToCurrentUnits(float torque_nm);
 float DmMotorCurrentUnitsToTorque(float current_units);
+float DmMotorTorqueToCurrentUnitsFor(const DmMotor *motor, float torque_nm);
+float DmMotorCurrentUnitsToTorqueFor(const DmMotor *motor,
+                                     float current_units);
 bool DmMotorErrorIsFault(uint8_t error_code);
 bool DmMotorGetDefaultLimits(DmMotorType type, DmMotorLimits *out);
 bool DmMotorSetLimits(DmMotor *motor, const DmMotorLimits *limits);

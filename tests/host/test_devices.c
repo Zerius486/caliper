@@ -485,6 +485,30 @@ static void TestDmMotors(void)
   assert(DmMotorSetLimits(&m4340, &lim_new_pos));
   assert(!m4340.state.angle_initialized);
   assert(m4340.state.wraps == 0);
+
+  /* Instance-aware torque <-> current-units conversion across models */
+  assert(NearF(DmMotorTorqueToCurrentUnits(NAN), 0.0f, 1e-6f));
+  assert(NearF(DmMotorCurrentUnitsToTorque(INFINITY), 0.0f, 1e-6f));
+  assert(NearF(DmMotorTorqueToCurrentUnitsFor(NULL, 10.0f), 0.0f, 1e-6f));
+  assert(NearF(DmMotorCurrentUnitsToTorqueFor(NULL, 5000.0f), 0.0f, 1e-6f));
+  for (size_t i = 0U; i < sizeof(dm_models) / sizeof(dm_models[0]); ++i)
+  {
+    DmMotor m;
+    DmMotorInit(&m, dm_models[i].type, kDmMotorModeMit, 5U, 0x15U);
+    float half_t = 0.5f * dm_models[i].tmax;
+    assert(NearF(DmMotorTorqueToCurrentUnitsFor(&m, half_t), 5000.0f, 1e-2f));
+    assert(NearF(DmMotorTorqueToCurrentUnitsFor(&m, -dm_models[i].tmax * 2.0f),
+                 -10000.0f, 1e-2f));
+    assert(NearF(DmMotorCurrentUnitsToTorqueFor(&m, 5000.0f), half_t, 1e-3f));
+    assert(NearF(DmMotorCurrentUnitsToTorqueFor(&m, -20000.0f),
+                 -dm_models[i].tmax, 1e-3f));
+    assert(NearF(DmMotorTorqueToCurrentUnitsFor(&m, NAN), 0.0f, 1e-6f));
+    assert(NearF(DmMotorCurrentUnitsToTorqueFor(&m, NAN), 0.0f, 1e-6f));
+  }
+  DmMotorLimits lim_scaled = {12.5f, 8.0f, 40.0f};
+  assert(DmMotorSetLimits(&m4340, &lim_scaled));
+  assert(NearF(DmMotorTorqueToCurrentUnitsFor(&m4340, 20.0f), 5000.0f, 1e-2f));
+  assert(NearF(DmMotorCurrentUnitsToTorqueFor(&m4340, -5000.0f), -20.0f, 1e-3f));
 }
 
 static void BuildLkRxFrame(uint8_t temp, int16_t iq, int16_t speed_dps,

@@ -129,27 +129,82 @@ static void DmMotorPackFloat(float value, uint8_t tx_data[4])
   tx_data[3] = converter.bytes[3];
 }
 
+static float DmMotorReadTorqueMax(const DmMotor *motor)
+{
+  if (motor == NULL)
+  {
+    return 0.0f;
+  }
+  uint32_t primask = BspEnterCritical();
+  float torque_max = motor->limits.torque_max;
+  BspExitCritical(primask);
+  return (isfinite(torque_max) && torque_max > 0.0f) ? torque_max : 0.0f;
+}
+
 /**
- * @brief 将J4310目标力矩转换为电流单位值
+ * @brief 将J4310目标力矩转换为电流单位值（保留兼容）
  * @param torque_nm 目标力矩（Nm）
  * @return 电流单位值
  */
 float DmMotorTorqueToCurrentUnits(float torque_nm)
 {
+  if (!isfinite(torque_nm))
+  {
+    return 0.0f;
+  }
   float torque = MathClamp(torque_nm, kDmMotorTorqueMin, kDmMotorTorqueMax);
   return torque * kDmMotorCurrentUnitsMax / kDmMotorTorqueMax;
 }
 
 /**
- * @brief 将J4310电流单位值转换为估计力矩
+ * @brief 将J4310电流单位值转换为估计力矩（保留兼容）
  * @param current_units 电流单位值
  * @return 估计力矩（Nm）
  */
 float DmMotorCurrentUnitsToTorque(float current_units)
 {
+  if (!isfinite(current_units))
+  {
+    return 0.0f;
+  }
   float current = MathClamp(current_units, -kDmMotorCurrentUnitsMax,
                             kDmMotorCurrentUnitsMax);
   return current * kDmMotorTorqueMax / kDmMotorCurrentUnitsMax;
+}
+
+/**
+ * @brief 按电机实例 torque_max 将目标力矩换算为电流单位值（[-10000, 10000]）
+ * @param motor 达妙电机对象指针
+ * @param torque_nm 目标力矩（Nm）
+ * @return 电流单位值，参数或量程无效时返回 0.0f
+ */
+float DmMotorTorqueToCurrentUnitsFor(const DmMotor *motor, float torque_nm)
+{
+  float torque_max = DmMotorReadTorqueMax(motor);
+  if (torque_max <= 0.0f || !isfinite(torque_nm))
+  {
+    return 0.0f;
+  }
+  float torque = MathClamp(torque_nm, -torque_max, torque_max);
+  return torque * kDmMotorCurrentUnitsMax / torque_max;
+}
+
+/**
+ * @brief 按电机实例 torque_max 将电流单位值换算为力矩（Nm）
+ * @param motor 达妙电机对象指针
+ * @param current_units 电流单位值
+ * @return 估计力矩（Nm），参数或量程无效时返回 0.0f
+ */
+float DmMotorCurrentUnitsToTorqueFor(const DmMotor *motor, float current_units)
+{
+  float torque_max = DmMotorReadTorqueMax(motor);
+  if (torque_max <= 0.0f || !isfinite(current_units))
+  {
+    return 0.0f;
+  }
+  float current = MathClamp(current_units, -kDmMotorCurrentUnitsMax,
+                            kDmMotorCurrentUnitsMax);
+  return current * torque_max / kDmMotorCurrentUnitsMax;
 }
 
 /**
