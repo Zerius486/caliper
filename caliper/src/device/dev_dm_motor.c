@@ -177,6 +177,85 @@ uint32_t DmMotorTxId(const DmMotor *motor)
 }
 
 /**
+ * @brief 查询达妙电机型号对应的默认协议量程（PMAX/VMAX/TMAX）
+ * @param type 达妙电机型号
+ * @param out 输出量程指针
+ * @return true 型号受支持且已写入 out; false out 为空或型号未知/未指定
+ */
+bool DmMotorGetDefaultLimits(DmMotorType type, DmMotorLimits *out)
+{
+  if (out == NULL)
+  {
+    return false;
+  }
+
+  switch (type)
+  {
+  case kDmMotorTypeJ4310:
+    out->position_max = kDmMotorPositionMax;
+    out->velocity_max = kDmMotorVelocityMax;
+    out->torque_max = kDmMotorTorqueMax;
+    return true;
+  case kDmMotorTypeJ4340:
+    out->position_max = kDmMotorJ4340PositionMax;
+    out->velocity_max = kDmMotorJ4340VelocityMax;
+    out->torque_max = kDmMotorJ4340TorqueMax;
+    return true;
+  case kDmMotorTypeJ6248P:
+    out->position_max = kDmMotorJ6248PPositionMax;
+    out->velocity_max = kDmMotorJ6248PVelocityMax;
+    out->torque_max = kDmMotorJ6248PTorqueMax;
+    return true;
+  case kDmMotorTypeJ8009P:
+    out->position_max = kDmMotorJ8009PPositionMax;
+    out->velocity_max = kDmMotorJ8009PVelocityMax;
+    out->torque_max = kDmMotorJ8009PTorqueMax;
+    return true;
+  case kDmMotorTypeJ10010L:
+    out->position_max = kDmMotorJ10010LPositionMax;
+    out->velocity_max = kDmMotorJ10010LVelocityMax;
+    out->torque_max = kDmMotorJ10010LTorqueMax;
+    return true;
+  case kDmMotorTypeNone:
+  default:
+    return false;
+  }
+}
+
+/**
+ * @brief 原子更新达妙电机协议量程（PMAX/VMAX/TMAX）
+ * @note 若 position_max 发生变化，自动重置多圈展开状态以防跨圈周期错乱。
+ * @param motor 达妙电机对象指针
+ * @param limits 新量程指针（三项均须有限且 > 0）
+ * @return true 更新成功; false 参数无效
+ */
+bool DmMotorSetLimits(DmMotor *motor, const DmMotorLimits *limits)
+{
+  if (motor == NULL || limits == NULL ||
+      !isfinite(limits->position_max) || limits->position_max <= 0.0f ||
+      !isfinite(limits->velocity_max) || limits->velocity_max <= 0.0f ||
+      !isfinite(limits->torque_max) || limits->torque_max <= 0.0f)
+  {
+    return false;
+  }
+
+  uint32_t primask = BspEnterCritical();
+  bool pos_changed = (motor->limits.position_max != limits->position_max);
+  motor->limits = *limits;
+  if (pos_changed)
+  {
+    motor->state.wraps = 0;
+    motor->state.raw_angle = 0.0f;
+    motor->state.previous_raw_angle = 0.0f;
+    motor->state.continuous_angle = 0.0;
+    motor->state.angle = 0.0f;
+    motor->state.angle_initialized = false;
+  }
+  BspExitCritical(primask);
+  return true;
+}
+
+/**
  * @brief 初始化达妙电机对象
  * @param motor 达妙电机对象指针
  * @param type 电机类型
@@ -201,14 +280,11 @@ void DmMotorInit(DmMotor *motor, DmMotorType type, DmMotorMode mode,
   motor->state.velocity_limit = kDmForcePositionDefaultVelocityLimit;
   motor->state.current_limit = (uint16_t)kDmMotorCurrentUnitsMax;
 
-  motor->limits.position_max = kDmMotorPositionMax;
-  motor->limits.velocity_max = kDmMotorVelocityMax;
-  motor->limits.torque_max = kDmMotorTorqueMax;
-  if (type == kDmMotorTypeJ8009P)
+  if (!DmMotorGetDefaultLimits(type, &motor->limits))
   {
-    motor->limits.position_max = kDmMotorJ8009PPositionMax;
-    motor->limits.velocity_max = kDmMotorJ8009PVelocityMax;
-    motor->limits.torque_max = kDmMotorJ8009PTorqueMax;
+    motor->limits.position_max = kDmMotorPositionMax;
+    motor->limits.velocity_max = kDmMotorVelocityMax;
+    motor->limits.torque_max = kDmMotorTorqueMax;
   }
 
   PeripheralOps ops = {

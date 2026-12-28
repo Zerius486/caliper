@@ -48,13 +48,13 @@ Device 使用 BSP 通信，也可组合算法；Application 组织设备和控�
 
 通过 `PeripheralManagerRegister(&dev.guard, is_critical)` 登记外设后，标记为 `is_critical = true` 的关键外设一旦故障或超时离线，`ManagerTaskLoop()` 会自动触发全局急停（`PeripheralManagerEmergencyStopAll()`）。
 
-### DM8009P 电机
+### 达妙（DM）系列电机
 
-`dev_dm_motor.h` 支持 J4310 和 J8009P，复用 MIT、位置速度、速度及力位混控模式的控制帧与反馈解析：
+`dev_dm_motor.h` 支持 `J4310`、`J4340`、`J6248P`、`J8009P`、`J10010L` 五款预设型号，复用 MIT、位置速度、速度及力位混控模式的控制帧与反馈解析：
 
 ```c
 DmMotor motor;
-DmMotorInit(&motor, kDmMotorTypeJ8009P, kDmMotorModeMit, 1U, 0x11U);
+DmMotorInit(&motor, kDmMotorTypeJ4340, kDmMotorModeMit, 1U, 0x11U);
 
 // 收到反馈就绪后打包使能帧并发送
 uint8_t tx_data[8];
@@ -69,11 +69,21 @@ DmMotorPackMit(&motor, tx_data);
 
 `DmMotorUpdate()` 按达妙反馈高 4 位解析 `error_code`（仅 `0x00` 失能、`0x01` 使能为正常态；`0x02`–`0x07` 识别/编码器错误及 `>= 0x08` 硬件故障均通过 `DmMotorErrorIsFault()` 触发 `PeripheralGuardTriggerFault()`）。`DmMotorFloatToUint()` 采用四舍五入量化（`0.0f` 精确映射至中点 `0x8000` / `0x800`）。四个模式打包函数在未使能、离线或故障状态下均输出安全零值。通用单电机服务状态机可复用 `DmMotorServiceStep()`（在 Fault / Offline / Disable 分支均清零 `has_enable_tx`，避免恢复时白等重试周期）。
 
-J8009P 的协议量程预设为位置 ±12.5 rad、速度 ±45 rad/s、力矩 ±54 Nm。接入前用达妙调试助手读取电机的 PMAX、VMAX、TMAX；若不同，在初始化后修改 `motor.limits.position_max`、`velocity_max`、`torque_max`，三者必须为正。命令编码与所有模式的反馈解码共用这组量程。协议量程不等于额定或峰值力矩，实际输出限幅由应用按电机规格与机构要求设置。
+各型号默认协议量程预设（可通过 `DmMotorGetDefaultLimits()` 查询）：
 
-反馈和目标使用输出轴侧的 rad、rad/s、Nm，不再重复换算电机内部减速比。原有无型号参数的 `DmMotorTorqueToCurrentUnits()`、`DmMotorCurrentUnitsToTorque()` 保留 J4310 的换算含义；J8009P 的 MIT 控制直接填写 `given_torque`。
+| 型号枚举 | 常见电机型号 | `PMAX` (rad) | `VMAX` (rad/s) | `TMAX` (Nm) | 备注 |
+| --- | --- | :---: | :---: | :---: | --- |
+| `kDmMotorTypeJ4310` | DM-J4310 | 12.5 | 30.0 | 10.0 | 24V 默认 |
+| `kDmMotorTypeJ4340` | DM-J4340 (DM4340) | 12.5 | 8.0 | 28.0 | 24V 默认（48V 版 `VMAX` 通常为 `10.0`） |
+| `kDmMotorTypeJ6248P` | DM-J6248P (DM6248) | 12.5 | 20.0 | 120.0 | 常见固件预设；使能前务必与上位机核对 |
+| `kDmMotorTypeJ8009P` | DM-J8009P | 12.5 | 45.0 | 54.0 | 24V/48V 默认 |
+| `kDmMotorTypeJ10010L` | DM-J10010L (DM10010L) | 12.5 | 25.0 | 200.0 | 协议 `TMAX` 默认 200 Nm（机械峰值约 120 Nm） |
 
-帧格式依据 [DM-J8009P-2EC V1.0 手册](https://github.com/enactic/damiao/blob/main/website/i18n/en/docusaurus-plugin-content-docs/current/products/hardware/dm-j8009p-2ec-v1.0.mdx)，量程可由电机端配置，需与实机一致。力位混控模式是否可用取决于电机固件版本。
+接入实机前务必使用达妙调试助手读取电机端 `PMAX`、`VMAX`、`TMAX` 寄存器（尤其是 `DM4340` 48V、`DM6248P` 与 `DM10010L`）；若与预设不同，请调用 `DmMotorSetLimits(&motor, &limits)` 原子更新（三项均须有限且 `> 0`，修改 `position_max` 时会自动重置多圈展开状态）。命令编码与所有模式的反馈解码共用这组量程。协议量程不等于额定或峰值力矩，实际输出限幅由应用按电机规格与机构要求设置。
+
+反馈和目标使用输出轴侧的 rad、rad/s、Nm，不再重复换算电机内部减速比。原有无型号参数的 `DmMotorTorqueToCurrentUnits()`、`DmMotorCurrentUnitsToTorque()` 保留 J4310 的换算含义；其余型号及 MIT 控制直接填写 `given_torque`。
+
+帧格式依据达妙官方公开协议及 [DM-J8009P-2EC V1.0 手册](https://github.com/enactic/damiao/blob/main/website/i18n/en/docusaurus-plugin-content-docs/current/products/hardware/dm-j8009p-2ec-v1.0.mdx)，量程可由电机端配置，需与实机一致。力位混控模式是否可用取决于电机固件版本。
 
 ## 2. 实现周期控制
 

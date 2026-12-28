@@ -20,7 +20,7 @@ extern "C" {
 // 外设类型枚举
 typedef enum {
   kPeripheralTypeMotorDji = 0, // 大疆 CAN 电机 (M3508 / M2006 / GM6020)
-  kPeripheralTypeMotorDm = 1,  // 达妙 CAN 电机 (J4310 / J8009P)
+  kPeripheralTypeMotorDm = 1,  // 达妙 CAN 电机 (J4310 / J4340 / J6248P / J8009P / J10010L)
   kPeripheralTypeMotorLk = 2,  // 瓴控 CAN 电机
   kPeripheralTypeImu = 3,      // 惯导传感器 (BMI088 等)
   kPeripheralTypeRemote = 4,   // 遥控器 (DJI DT7 等)

@@ -25,10 +25,25 @@ static const float kDmMotorTorqueMin = -10.0f;
 static const float kDmMotorTorqueMax = 10.0f;
 static const float kDmMotorCurrentUnitsMax = 10000.0f;
 
+// J4340 (24V 默认) 协议量程预设（48V 版 VMAX 通常为 10 rad/s，可通过 DmMotorSetLimits 调整）。
+static const float kDmMotorJ4340PositionMax = 12.5f;
+static const float kDmMotorJ4340VelocityMax = 8.0f;
+static const float kDmMotorJ4340TorqueMax = 28.0f;
+
+// J6248P 协议量程预设（上电使能前请与达妙调试助手中的 PMAX/VMAX/TMAX 核对）。
+static const float kDmMotorJ6248PPositionMax = 12.5f;
+static const float kDmMotorJ6248PVelocityMax = 20.0f;
+static const float kDmMotorJ6248PTorqueMax = 120.0f;
+
 // J8009P协议量程预设，可通过电机对象按实际配置调整。
 static const float kDmMotorJ8009PPositionMax = 12.5f;
 static const float kDmMotorJ8009PVelocityMax = 45.0f;
 static const float kDmMotorJ8009PTorqueMax = 54.0f;
+
+// J10010L 协议量程预设（协议 TMAX 默认 200 Nm，机械峰值约 120 Nm）。
+static const float kDmMotorJ10010LPositionMax = 12.5f;
+static const float kDmMotorJ10010LVelocityMax = 25.0f;
+static const float kDmMotorJ10010LTorqueMax = 200.0f;
 
 // 达妙电机类型枚举
 typedef enum
@@ -36,6 +51,9 @@ typedef enum
   kDmMotorTypeNone = 0, // 未指定型号
   kDmMotorTypeJ4310,    // J4310系列
   kDmMotorTypeJ8009P,   // J8009P系列
+  kDmMotorTypeJ4340,    // J4340系列（DM4340）
+  kDmMotorTypeJ6248P,   // J6248P系列（DM6248）
+  kDmMotorTypeJ10010L,  // J10010L系列（DM10010L）
 } DmMotorType;
 
 // 达妙电机对称协议量程，与电机端配置保持一致，不代表机械限幅。
@@ -168,6 +186,8 @@ typedef struct
 float DmMotorTorqueToCurrentUnits(float torque_nm);
 float DmMotorCurrentUnitsToTorque(float current_units);
 bool DmMotorErrorIsFault(uint8_t error_code);
+bool DmMotorGetDefaultLimits(DmMotorType type, DmMotorLimits *out);
+bool DmMotorSetLimits(DmMotor *motor, const DmMotorLimits *limits);
 uint32_t DmMotorTxId(const DmMotor *motor);
 void DmMotorInit(DmMotor *motor, DmMotorType type, DmMotorMode mode,
                  uint32_t id, uint32_t master_id);

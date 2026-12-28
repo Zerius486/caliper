@@ -380,6 +380,111 @@ static void TestDmMotors(void)
   DmMotorPackZeroOffset(&dm, tx);
   assert(tx[7] == (uint8_t)kDmMotorCommandZeroOffset);
   assert(!dm.state.angle_initialized);
+
+  /* Default limits lookup & invalid guards */
+  DmMotorLimits lim = {0};
+  assert(!DmMotorGetDefaultLimits(kDmMotorTypeJ4310, NULL));
+  assert(!DmMotorGetDefaultLimits(kDmMotorTypeNone, &lim));
+  assert(!DmMotorGetDefaultLimits((DmMotorType)99, &lim));
+  assert(DmMotorGetDefaultLimits(kDmMotorTypeJ4310, &lim) &&
+         NearF(lim.position_max, 12.5f, 1e-4f) &&
+         NearF(lim.velocity_max, 30.0f, 1e-4f) &&
+         NearF(lim.torque_max, 10.0f, 1e-4f));
+  assert(DmMotorGetDefaultLimits(kDmMotorTypeJ4340, &lim) &&
+         NearF(lim.position_max, 12.5f, 1e-4f) &&
+         NearF(lim.velocity_max, 8.0f, 1e-4f) &&
+         NearF(lim.torque_max, 28.0f, 1e-4f));
+  assert(DmMotorGetDefaultLimits(kDmMotorTypeJ6248P, &lim) &&
+         NearF(lim.position_max, 12.5f, 1e-4f) &&
+         NearF(lim.velocity_max, 20.0f, 1e-4f) &&
+         NearF(lim.torque_max, 120.0f, 1e-4f));
+  assert(DmMotorGetDefaultLimits(kDmMotorTypeJ8009P, &lim) &&
+         NearF(lim.position_max, 12.5f, 1e-4f) &&
+         NearF(lim.velocity_max, 45.0f, 1e-4f) &&
+         NearF(lim.torque_max, 54.0f, 1e-4f));
+  assert(DmMotorGetDefaultLimits(kDmMotorTypeJ10010L, &lim) &&
+         NearF(lim.position_max, 12.5f, 1e-4f) &&
+         NearF(lim.velocity_max, 25.0f, 1e-4f) &&
+         NearF(lim.torque_max, 200.0f, 1e-4f));
+
+  /* Round-trip check for J4340, J6248P, J10010L (midpoint + high velocity/torque) */
+  const struct
+  {
+    DmMotorType type;
+    float pmax;
+    float vmax;
+    float tmax;
+    float test_v;
+    float test_t;
+  } dm_models[] = {
+      {kDmMotorTypeJ4340, 12.5f, 8.0f, 28.0f, -6.5f, 22.0f},
+      {kDmMotorTypeJ6248P, 12.5f, 20.0f, 120.0f, 15.0f, -95.0f},
+      {kDmMotorTypeJ10010L, 12.5f, 25.0f, 200.0f, -18.5f, 160.0f},
+  };
+  for (size_t i = 0U; i < sizeof(dm_models) / sizeof(dm_models[0]); ++i)
+  {
+    DmMotor m;
+    DmMotorInit(&m, dm_models[i].type, kDmMotorModeMit, 3U, 0x13U);
+    assert(NearF(m.limits.position_max, dm_models[i].pmax, 1e-4f));
+    assert(NearF(m.limits.velocity_max, dm_models[i].vmax, 1e-4f));
+    assert(NearF(m.limits.torque_max, dm_models[i].tmax, 1e-4f));
+
+    BuildDmRxFrame(3U, 0x00U, 2.5f, dm_models[i].test_v, dm_models[i].test_t,
+                   dm_models[i].pmax, dm_models[i].vmax, dm_models[i].tmax, rx);
+    DmMotorUpdate(&m, rx);
+    assert(NearF(m.state.angle, 2.5f, 0.01f));
+    assert(NearF(m.state.omega, dm_models[i].test_v,
+                 2.0f * dm_models[i].vmax / 4095.0f + 1e-3f));
+    assert(NearF(m.state.torque, dm_models[i].test_t,
+                 2.0f * dm_models[i].tmax / 4095.0f + 1e-3f));
+
+    DmMotorPackEnable(&m, tx);
+    m.state.kp = 0.0f;
+    m.state.kd = 0.0f;
+    DmMotorSetMitTarget(&m, 0.0f, 0.0f, 0.0f);
+    DmMotorPackMit(&m, tx);
+    assert((uint16_t)(((uint16_t)tx[0] << 8) | tx[1]) == 0x8000U);
+    assert((uint16_t)(((uint16_t)tx[2] << 4) | (tx[3] >> 4)) == 0x800U);
+    assert((uint16_t)(((uint16_t)(tx[6] & 0x0FU) << 8) | tx[7]) == 0x800U);
+
+    DmMotorSetMitTarget(&m, -3.5f, dm_models[i].test_v, dm_models[i].test_t);
+    DmMotorPackMit(&m, tx);
+    uint16_t pv = (uint16_t)(((uint16_t)tx[0] << 8) | tx[1]);
+    uint16_t vv = (uint16_t)(((uint16_t)tx[2] << 4) | (tx[3] >> 4));
+    uint16_t tv = (uint16_t)(((uint16_t)(tx[6] & 0x0FU) << 8) | tx[7]);
+    assert(NearF((float)pv * 2.0f * dm_models[i].pmax / 65535.0f -
+                     dm_models[i].pmax,
+                 -3.5f, 0.01f));
+    assert(NearF((float)vv * 2.0f * dm_models[i].vmax / 4095.0f -
+                     dm_models[i].vmax,
+                 dm_models[i].test_v,
+                 2.0f * dm_models[i].vmax / 4095.0f + 1e-3f));
+    assert(NearF((float)tv * 2.0f * dm_models[i].tmax / 4095.0f -
+                     dm_models[i].tmax,
+                 dm_models[i].test_t,
+                 2.0f * dm_models[i].tmax / 4095.0f + 1e-3f));
+  }
+
+  /* DmMotorSetLimits guards, preserves unwrap on vel/torque change, resets unwrap on pos change */
+  DmMotor m4340;
+  DmMotorInit(&m4340, kDmMotorTypeJ4340, kDmMotorModeMit, 4U, 0x14U);
+  BuildDmRxFrame(4U, 0x00U, 1.0f, 0.0f, 0.0f, 12.5f, 8.0f, 28.0f, rx);
+  DmMotorUpdate(&m4340, rx);
+  assert(m4340.state.angle_initialized);
+  DmMotorLimits bad_lim = {0.0f, 10.0f, 28.0f};
+  assert(!DmMotorSetLimits(NULL, &bad_lim));
+  assert(!DmMotorSetLimits(&m4340, NULL));
+  assert(!DmMotorSetLimits(&m4340, &bad_lim));
+  bad_lim.position_max = NAN;
+  assert(!DmMotorSetLimits(&m4340, &bad_lim));
+  DmMotorLimits lim_48v = {12.5f, 10.0f, 28.0f};
+  assert(DmMotorSetLimits(&m4340, &lim_48v));
+  assert(NearF(m4340.limits.velocity_max, 10.0f, 1e-4f));
+  assert(m4340.state.angle_initialized);
+  DmMotorLimits lim_new_pos = {6.283185f, 10.0f, 28.0f};
+  assert(DmMotorSetLimits(&m4340, &lim_new_pos));
+  assert(!m4340.state.angle_initialized);
+  assert(m4340.state.wraps == 0);
 }
 
 static void BuildLkRxFrame(uint8_t temp, int16_t iq, int16_t speed_dps,
