@@ -42,10 +42,12 @@ extern "C"
     float output_max;
     bool angle_wrap_enabled;
 
-    // ZOH 离散增益
+    // ZOH 离散增益（含 2 阶速度辅助降阶 ESO 增益 lv1/lv2）
     float l1;
     float l2;
     float l3;
+    float lv1;
+    float lv2;
     float kp;
     float kd;
 
@@ -74,6 +76,13 @@ extern "C"
   float LadrcCalculate(LadrcObject *ladrc, float ref, float feedback);
   float LadrcCalculateFull(LadrcObject *ladrc, float ref, float feedback, float ref_accel_ff,
                            float dist_ff);
+
+  /**
+   * @brief 2 阶速度辅助降阶 ZOH LADRC（云台陀螺/达妙角速度直测场景，降观测相位滞后与高频放噪）
+   */
+  float LadrcCalculateWithVelocity(LadrcObject *ladrc, float ref_pos, float feedback_pos,
+                                   float ref_vel, float feedback_vel, float ref_accel_ff,
+                                   float dist_ff);
 
 #ifdef __cplusplus
 }

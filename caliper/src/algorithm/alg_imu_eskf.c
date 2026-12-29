@@ -4,6 +4,12 @@
 #include <stddef.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define ALG_ESKF_NOINLINE __attribute__((noinline))
+#else
+#define ALG_ESKF_NOINLINE
+#endif
+
 static const float kDefaultQDiag[6] = {1.0e-5f, 1.0e-5f, 1.0e-5f, 1.0e-8f, 1.0e-8f, 1.0e-8f};
 static const float kDefaultRDiag[3] = {0.25f, 0.25f, 0.25f};
 static const float kInitPTheta = 1.0e-2f;
@@ -53,9 +59,27 @@ static void EskfGravityInBody(Quaternion q, float g, float out[3])
   out[2] = (1.0f - 2.0f * (q.x * q.x + q.y * q.y)) * g;
 }
 
-// 稀疏分块预测 P^- = F * P * F^T + Q，其中 F = [F_aa, -dt*I; 0, I]
-static void EskfPredictCovariance(ImuEskfObject *eskf, const float f_aa[9], float dt)
+// 稀疏分块预测 P^- = F * P * F^T + (dt/dt_nom)*Q，其中 F = [F_aa, -dt*I; 0, I]
+static ALG_ESKF_NOINLINE void EskfPredictCovariance(ImuEskfObject *eskf, Quaternion dq, float dt,
+                                                    float q_scale)
 {
+  // 直接由已归一化的增量四元数 dq 导出 F_aa = R(dq)^T，免除重复 sqrtf/sinf/cosf
+  float xx = dq.x * dq.x;
+  float yy = dq.y * dq.y;
+  float zz = dq.z * dq.z;
+  float xy = dq.x * dq.y;
+  float xz = dq.x * dq.z;
+  float yz = dq.y * dq.z;
+  float wx = dq.w * dq.x;
+  float wy = dq.w * dq.y;
+  float wz = dq.w * dq.z;
+
+  float f_aa[9] = {
+      1.0f - 2.0f * (yy + zz), 2.0f * (xy + wz),        2.0f * (xz - wy),
+      2.0f * (xy - wz),        1.0f - 2.0f * (xx + zz), 2.0f * (yz + wx),
+      2.0f * (xz + wy),        2.0f * (yz - wx),        1.0f - 2.0f * (xx + yy),
+  };
+
   float *p = eskf->p;
   float new_ab[9];
   float a_blk[9];
@@ -83,8 +107,7 @@ static void EskfPredictCovariance(ImuEskfObject *eskf, const float f_aa[9], floa
     }
   }
 
-  // 3. P_aa^- = A * F_aa^T - dt * P_ab^- + Q_aa（仅算上三角，天然对称！）
-  // 修正旧版误用 new_ab[c*3+r] 转置导致非对称与偏置交叉项错误的 Bug
+  // 3. P_aa^- = A * F_aa^T - dt * P_ab^- + q_scale * Q_aa（仅算上三角，天然对称）
   for (uint8_t r = 0U; r < 3U; ++r)
   {
     for (uint8_t c = r; c < 3U; ++c)
@@ -94,14 +117,14 @@ static void EskfPredictCovariance(ImuEskfObject *eskf, const float f_aa[9], floa
       float val = sum - dt * new_ab[r * 3U + c];
       if (r == c)
       {
-        val += eskf->q_diag[r];
+        val += eskf->q_diag[r] * q_scale;
       }
       p[r * 6U + c] = val;
       p[c * 6U + r] = val;
     }
   }
 
-  // 4. 写回 P_ab^-、P_ba^- 及 P_bb^- = P_bb + Q_bb
+  // 4. 写回 P_ab^-、P_ba^- 及 P_bb^- = P_bb + q_scale * Q_bb
   for (uint8_t r = 0U; r < 3U; ++r)
   {
     for (uint8_t c = 0U; c < 3U; ++c)
@@ -110,7 +133,7 @@ static void EskfPredictCovariance(ImuEskfObject *eskf, const float f_aa[9], floa
       p[r * 6U + (c + 3U)] = v;
       p[(c + 3U) * 6U + r] = v;
     }
-    p[(r + 3U) * 6U + (r + 3U)] += eskf->q_diag[r + 3U];
+    p[(r + 3U) * 6U + (r + 3U)] += eskf->q_diag[r + 3U] * q_scale;
   }
 }
 
@@ -215,45 +238,13 @@ bool ImuEskfSetQr(ImuEskfObject *eskf, const float q_diag[6], const float r_diag
   return true;
 }
 
-AlgMatrixStatus ImuEskfUpdate(ImuEskfObject *eskf, const float accel[3], const float gyro[3],
-                              float dt)
+// 计算重力观测增益 K、注入误差状态并输出 r_scale（与 Predict / Joseph 平级隔离栈帧）
+static ALG_ESKF_NOINLINE AlgMatrixStatus EskfGravityGainAndInject(ImuEskfObject *eskf,
+                                                                  const float accel[3],
+                                                                  const float gb[3],
+                                                                  float k_gain[18],
+                                                                  float *r_scale_out)
 {
-  if (eskf == NULL || !eskf->initialized || !Vec3Finite(accel) || !Vec3Finite(gyro))
-  {
-    return kAlgMatrixNullPointer;
-  }
-
-  float step_dt = (isfinite(dt) && dt > 0.0f) ? dt : eskf->dt;
-  if (!(step_dt > 0.0f))
-  {
-    return kAlgMatrixSizeMismatch;
-  }
-
-  // 1. 名义态四元数预测：q^- = q * exp((omega - b) * dt)
-  float omega[3] = {
-      gyro[0] - eskf->gyro_bias[0],
-      gyro[1] - eskf->gyro_bias[1],
-      gyro[2] - eskf->gyro_bias[2],
-  };
-  float dtheta[3] = {omega[0] * step_dt, omega[1] * step_dt, omega[2] * step_dt};
-  float neg_dtheta[3] = {-dtheta[0], -dtheta[1], -dtheta[2]};
-
-  eskf->corrected_gyro[0] = omega[0];
-  eskf->corrected_gyro[1] = omega[1];
-  eskf->corrected_gyro[2] = omega[2];
-  eskf->q = QuaternionNormalize(QuaternionMultiply(eskf->q, So3Exp(dtheta)));
-
-  float f_aa[9];
-  So3ExpMat3(neg_dtheta, f_aa);
-  EskfPredictCovariance(eskf, f_aa, step_dt);
-
-  // 2. 重力观测预测：h = R(q)^T * g_w，雅可比 H = [[g_b]_x, 0_{3x3}]
-  float gb[3];
-  EskfGravityInBody(eskf->q, eskf->gravity, gb);
-  eskf->predicted_accel[0] = gb[0];
-  eskf->predicted_accel[1] = gb[1];
-  eskf->predicted_accel[2] = gb[2];
-
   // 自适应观测噪声：剧烈线性加速度时自动抬高 R，抑制姿态污染
   float a_norm = sqrtf(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]);
   float norm_err = fabsf(a_norm - eskf->gravity);
@@ -263,9 +254,9 @@ AlgMatrixStatus ImuEskfUpdate(ImuEskfObject *eskf, const float accel[3], const f
     float ratio = norm_err / eskf->accel_norm_gate;
     r_scale = 1.0f + ratio * ratio * 20.0f;
   }
+  *r_scale_out = r_scale;
 
   // 利用 H_aa = [gb]_x 的反对称稀疏性（对角全 0）直接计算 PH^T (6x3)
-  // [gb]_x = [ 0, -gz,  gy; gz, 0, -gx; -gy, gx, 0 ]，其转置为 -[gb]_x
   float gx = gb[0];
   float gy = gb[1];
   float gz = gb[2];
@@ -302,7 +293,6 @@ AlgMatrixStatus ImuEskfUpdate(ImuEskfObject *eskf, const float accel[3], const f
   }
 
   // 卡尔曼增益 K = (P H^T) * S^-1 (6x3)
-  float k_gain[18];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
     float a0 = ph_t[r * 3U + 0U];
@@ -326,20 +316,35 @@ AlgMatrixStatus ImuEskfUpdate(ImuEskfObject *eskf, const float accel[3], const f
   eskf->gyro_bias[0] += dx[3];
   eskf->gyro_bias[1] += dx[4];
   eskf->gyro_bias[2] += dx[5];
+  return kAlgMatrixOk;
+}
 
-  // 对称 Joseph 协方差更新：P^+ = (I - K H) P (I - K H)^T + K R K^T
-  // 利用 P^+ = P - K (PH^T)^T - (PH^T) K^T + K S K^T（在精确算术下与 Joseph 等价且仅需 21 项上三角！）
-  // 注：改用显式 (I - KH) * P 与 (I - KH)^T 保证数值正定性
-  float m_mat[36];
+// 对称 Joseph 协方差更新：预计算 KH 仅 6 行，再按 21 项上三角原地写回（独立栈帧）
+static ALG_ESKF_NOINLINE void EskfJosephUpdateGravity(ImuEskfObject *eskf, const float k_gain[18],
+                                                      const float gb[3], float r_scale)
+{
+  float gx = gb[0];
+  float gy = gb[1];
+  float gz = gb[2];
+  const float *p = eskf->p;
+
+  float kh[6][3];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
-    // H = [[gb]_x, 0]，故 (K H)_{r, 0..2} = K_r * [gb]_x，后三列全 0
     float k0 = k_gain[r * 3U + 0U];
     float k1 = k_gain[r * 3U + 1U];
     float k2 = k_gain[r * 3U + 2U];
-    float kh0 = k1 * gz - k2 * gy;
-    float kh1 = -k0 * gz + k2 * gx;
-    float kh2 = k0 * gy - k1 * gx;
+    kh[r][0] = k1 * gz - k2 * gy;
+    kh[r][1] = -k0 * gz + k2 * gx;
+    kh[r][2] = k0 * gy - k1 * gx;
+  }
+
+  float m_mat[36];
+  for (uint8_t r = 0U; r < 6U; ++r)
+  {
+    float kh0 = kh[r][0];
+    float kh1 = kh[r][1];
+    float kh2 = kh[r][2];
     for (uint8_t c = 0U; c < 6U; ++c)
     {
       m_mat[r * 6U + c] =
@@ -351,28 +356,74 @@ AlgMatrixStatus ImuEskfUpdate(ImuEskfObject *eskf, const float accel[3], const f
   float r1 = eskf->r_diag[1] * r_scale;
   float r2 = eskf->r_diag[2] * r_scale;
 
-  // 仅算上三角 21 项，再利用对称性镜像，直接覆盖 eskf->p（零额外 36-float 栈矩阵）
   for (uint8_t r = 0U; r < 6U; ++r)
   {
+    float m0 = m_mat[r * 6U + 0U];
+    float m1 = m_mat[r * 6U + 1U];
+    float m2 = m_mat[r * 6U + 2U];
+    float kr0 = k_gain[r * 3U + 0U] * r0;
+    float kr1 = k_gain[r * 3U + 1U] * r1;
+    float kr2 = k_gain[r * 3U + 2U] * r2;
     for (uint8_t c = r; c < 6U; ++c)
     {
-      float kc0 = k_gain[c * 3U + 0U];
-      float kc1 = k_gain[c * 3U + 1U];
-      float kc2 = k_gain[c * 3U + 2U];
-      float khc0 = kc1 * gz - kc2 * gy;
-      float khc1 = -kc0 * gz + kc2 * gx;
-      float khc2 = kc0 * gy - kc1 * gx;
-
-      float val = m_mat[r * 6U + c] - (m_mat[r * 6U + 0U] * khc0 + m_mat[r * 6U + 1U] * khc1 +
-                                       m_mat[r * 6U + 2U] * khc2);
-      val += k_gain[r * 3U + 0U] * r0 * kc0 + k_gain[r * 3U + 1U] * r1 * kc1 +
-             k_gain[r * 3U + 2U] * r2 * kc2;
+      float val = m_mat[r * 6U + c] - (m0 * kh[c][0] + m1 * kh[c][1] + m2 * kh[c][2]) +
+                  kr0 * k_gain[c * 3U + 0U] + kr1 * k_gain[c * 3U + 1U] + kr2 * k_gain[c * 3U + 2U];
       eskf->p[r * 6U + c] = val;
       eskf->p[c * 6U + r] = val;
     }
   }
 
   EskfSymmetrizeAndClampP(eskf->p);
+}
+
+AlgMatrixStatus ImuEskfUpdate(ImuEskfObject *eskf, const float accel[3], const float gyro[3],
+                              float dt)
+{
+  if (eskf == NULL || !eskf->initialized || !Vec3Finite(accel) || !Vec3Finite(gyro))
+  {
+    return kAlgMatrixNullPointer;
+  }
+
+  float step_dt = (isfinite(dt) && dt > 0.0f) ? dt : eskf->dt;
+  if (!(step_dt > 0.0f))
+  {
+    return kAlgMatrixSizeMismatch;
+  }
+
+  // 1. 名义态四元数预测：q^- = q * exp((omega - b) * dt)
+  float omega[3] = {
+      gyro[0] - eskf->gyro_bias[0],
+      gyro[1] - eskf->gyro_bias[1],
+      gyro[2] - eskf->gyro_bias[2],
+  };
+  float dtheta[3] = {omega[0] * step_dt, omega[1] * step_dt, omega[2] * step_dt};
+
+  eskf->corrected_gyro[0] = omega[0];
+  eskf->corrected_gyro[1] = omega[1];
+  eskf->corrected_gyro[2] = omega[2];
+
+  Quaternion dq = So3Exp(dtheta);
+  eskf->q = QuaternionNormalize(QuaternionMultiply(eskf->q, dq));
+
+  float q_scale = step_dt / eskf->dt;
+  EskfPredictCovariance(eskf, dq, step_dt, q_scale);
+
+  // 2. 重力观测预测与平级栈帧隔离的增益/注入 + Joseph 协方差更新
+  float gb[3];
+  EskfGravityInBody(eskf->q, eskf->gravity, gb);
+  eskf->predicted_accel[0] = gb[0];
+  eskf->predicted_accel[1] = gb[1];
+  eskf->predicted_accel[2] = gb[2];
+
+  float k_gain[18];
+  float r_scale = 1.0f;
+  AlgMatrixStatus st = EskfGravityGainAndInject(eskf, accel, gb, k_gain, &r_scale);
+  if (st != kAlgMatrixOk)
+  {
+    return st;
+  }
+
+  EskfJosephUpdateGravity(eskf, k_gain, gb, r_scale);
   EskfGravityInBody(eskf->q, eskf->gravity, eskf->predicted_accel);
   return kAlgMatrixOk;
 }

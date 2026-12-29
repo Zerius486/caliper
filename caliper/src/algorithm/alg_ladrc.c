@@ -18,10 +18,12 @@ static bool LadrcRecomputeGains(LadrcObject *ladrc)
   }
 
   float inv_h = 1.0f / h;
+  ladrc->lv1 = alpha * (2.0f - alpha);
+  ladrc->lv2 = (alpha * alpha) * inv_h;
   if (ladrc->order == kLadrcOrder1st)
   {
-    ladrc->l1 = alpha * (2.0f - alpha);
-    ladrc->l2 = (alpha * alpha) * inv_h;
+    ladrc->l1 = ladrc->lv1;
+    ladrc->l2 = ladrc->lv2;
     ladrc->l3 = 0.0f;
     ladrc->kp = delta * inv_h;
     ladrc->kd = 0.0f;
@@ -247,6 +249,59 @@ float LadrcCalculateFull(LadrcObject *ladrc, float ref, float feedback, float re
     u0 = ladrc->kp * err - ladrc->kd * ladrc->z2 + ref_accel_ff;
     u_ladrc = (u0 - ladrc->z3) * ladrc->inv_b0;
   }
+
+  float raw_total = u_ladrc + dist_ff;
+  float clamped = MathClamp(raw_total, -ladrc->output_max, ladrc->output_max);
+  ladrc->output = clamped;
+  ladrc->is_saturated = (clamped != raw_total);
+  ladrc->last_dist_ff = dist_ff;
+  ladrc->u_prev = clamped - dist_ff;
+  return clamped;
+}
+
+float LadrcCalculateWithVelocity(LadrcObject *ladrc, float ref_pos, float feedback_pos,
+                                 float ref_vel, float feedback_vel, float ref_accel_ff,
+                                 float dist_ff)
+{
+  if (ladrc == NULL || !ladrc->initialized || ladrc->order != kLadrcOrder2nd ||
+      !isfinite(ref_pos) || !isfinite(feedback_pos) || !isfinite(ref_vel) ||
+      !isfinite(feedback_vel) || !isfinite(ref_accel_ff) || !isfinite(dist_ff))
+  {
+    if (ladrc != NULL)
+    {
+      ladrc->output = 0.0f;
+      ladrc->is_saturated = false;
+    }
+    return 0.0f;
+  }
+
+  float h = ladrc->dt;
+  bool wrap = ladrc->angle_wrap_enabled;
+  float pos_fb = wrap ? MathWrapPi(feedback_pos) : feedback_pos;
+
+  // 降阶 2 态速度-扰动 ZOH ESO：[z2 = v_hat, z3 = f_hat]，免去对位置二次微分放大噪声
+  if (ladrc->is_first_run)
+  {
+    ladrc->z1 = pos_fb;
+    ladrc->z2 = feedback_vel;
+    ladrc->z3 = 0.0f;
+    ladrc->u_prev = 0.0f;
+    ladrc->is_first_run = false;
+  }
+  else
+  {
+    float z2_pred = ladrc->z2 + h * (ladrc->z3 + ladrc->b0 * ladrc->u_prev);
+    float z3_pred = ladrc->z3;
+    float e_v = feedback_vel - z2_pred;
+    ladrc->z1 = pos_fb;
+    ladrc->z2 = z2_pred + ladrc->lv1 * e_v;
+    ladrc->z3 = z3_pred + ladrc->lv2 * e_v;
+  }
+
+  float err_p = wrap ? MathAngleDiff(ref_pos, pos_fb) : (ref_pos - pos_fb);
+  float err_v = ref_vel - feedback_vel;
+  float u0 = ladrc->kp * err_p + ladrc->kd * err_v + ref_accel_ff;
+  float u_ladrc = (u0 - ladrc->z3) * ladrc->inv_b0;
 
   float raw_total = u_ladrc + dist_ff;
   float clamped = MathClamp(raw_total, -ladrc->output_max, ladrc->output_max);

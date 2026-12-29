@@ -660,6 +660,10 @@ static float PowerAllocateCore(const PowerView *view, uint8_t count, float budge
           }
           s_min = mid;
           p_min_total = pm;
+          if ((hi - lo) <= 1.0e-4f || fabsf(dpm) <= 1.0e-4f)
+          {
+            break;
+          }
         }
       }
     }

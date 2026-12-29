@@ -175,6 +175,35 @@ static void TestAttitudeEskfAhrs(void)
     }
   }
 
+  // ESKF 动态 dt 按 step_dt/dt 等比缩放 Q（水平静止下 Yaw 零偏方差不受重力观测更新影响）
+  ImuEskfObject eskf_1ms, eskf_2ms;
+  TEST_CHECK(ImuEskfInit(&eskf_1ms, 0.001f, 9.80665f, NULL, NULL));
+  TEST_CHECK(ImuEskfInit(&eskf_2ms, 0.001f, 9.80665f, NULL, NULL));
+  float p55_init = eskf_1ms.p[5 * 6 + 5];
+  float level_accel[3] = {0.0f, 0.0f, 9.80665f};
+  float zero_gyro[3] = {0.0f, 0.0f, 0.0f};
+  TEST_CHECK(ImuEskfUpdate(&eskf_1ms, level_accel, zero_gyro, 0.001f) == kAlgMatrixOk);
+  TEST_CHECK(ImuEskfUpdate(&eskf_2ms, level_accel, zero_gyro, 0.002f) == kAlgMatrixOk);
+  float dp_1ms = eskf_1ms.p[5 * 6 + 5] - p55_init;
+  float dp_2ms = eskf_2ms.p[5 * 6 + 5] - p55_init;
+  TEST_CHECK(dp_1ms > 0.0f);
+  TEST_CHECK_NEAR(dp_2ms, 2.0f * dp_1ms, 1e-9);
+
+  // ESKF 旋转激励下由 dq 直接导出 F_aa=R(dq)^T，协方差保持严格对称正定
+  float spin_gyro[3] = {0.5f, -0.3f, 1.2f};
+  for (int i = 0; i < 50; ++i)
+  {
+    TEST_CHECK(ImuEskfUpdate(&eskf_2ms, level_accel, spin_gyro, 0.002f) == kAlgMatrixOk);
+  }
+  for (int r = 0; r < 6; ++r)
+  {
+    TEST_CHECK(eskf_2ms.p[r * 6 + r] > 0.0f);
+    for (int c = r + 1; c < 6; ++c)
+    {
+      TEST_CHECK_NEAR(eskf_2ms.p[r * 6 + c], eskf_2ms.p[c * 6 + r], 1e-6);
+    }
+  }
+
   // AHRS 非阻塞在线标定与输出
   ImuAhrsConfig acfg;
   ImuAhrsConfigInit(&acfg, 0.001f);
@@ -246,6 +275,44 @@ static void TestControllers(void)
   TEST_CHECK(LadrcSetDt(&ladrc, 0.002f));
   TEST_CHECK(LadrcSetB0(&ladrc, 12.0f));
 
+  // LADRC 2 阶速度辅助降阶 ESO（LadrcCalculateWithVelocity）：抗常值未知扰动 + 环绕角 + 拒 1 阶
+  LadrcConfig lcfg_1st;
+  LadrcConfigInit(&lcfg_1st, kLadrcOrder1st, 0.001f);
+  LadrcObject ladrc_1st;
+  TEST_CHECK(LadrcInit(&ladrc_1st, &lcfg_1st));
+  TEST_CHECK(LadrcCalculateWithVelocity(&ladrc_1st, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) == 0.0f);
+
+  LadrcConfig vcfg;
+  LadrcConfigInit(&vcfg, kLadrcOrder2nd, 0.001f);
+  vcfg.omega_0 = 60.0f;
+  vcfg.omega_c = 15.0f;
+  vcfg.b0 = 10.0f;
+  vcfg.output_max = 10.0f;
+  vcfg.angle_wrap_enabled = false;
+  LadrcObject vladrc;
+  TEST_CHECK(LadrcInit(&vladrc, &vcfg));
+
+  float y_pos = 0.0f;
+  float y_vel = 0.0f;
+  const float dist_true = -15.0f;
+  for (int i = 0; i < 2000; ++i)
+  {
+    float u_cmd = LadrcCalculateWithVelocity(&vladrc, 1.0f, y_pos, 0.0f, y_vel, 0.0f, 0.0f);
+    float acc = 10.0f * u_cmd + dist_true;
+    y_pos += y_vel * 0.001f + 0.5f * acc * 0.001f * 0.001f;
+    y_vel += acc * 0.001f;
+  }
+  TEST_CHECK_NEAR(y_pos, 1.0f, 1e-2);
+  TEST_CHECK_NEAR(y_vel, 0.0f, 1e-2);
+  TEST_CHECK_NEAR(vladrc.z3, dist_true, 0.1);
+
+  // 环绕角跨 ±π 缝隙最短路径符号校验
+  LadrcReset(&vladrc);
+  LadrcSetAngleWrap(&vladrc, true);
+  float u_wrap = LadrcCalculateWithVelocity(&vladrc, ALG_PI_F - 0.05f, -ALG_PI_F + 0.05f, 0.0f,
+                                            0.0f, 0.0f, 0.0f);
+  TEST_CHECK(u_wrap < 0.0f);
+
   // DOB + Feedforward + GravityComp
   DobConfig dcfg = {.j_motor = 1e-4f,
                     .j_load = 2e-3f,
@@ -305,17 +372,110 @@ static void TestKineticsChassisKfPowerSysid(void)
     TEST_CHECK(fabsf(chassis.state.wheel_speed[i]) <= 1.0f + 1e-5f);
   }
 
-  // ChassisSpeedKf2D 闭式 3 态融合与世界系位移积分
+  // 舵轮 4 轮时间同步协调（等比例 steer_sync、预转向降速 align_scale 与 ±90° 滞回防抖）
+  Chassis steer_ch;
+  TEST_CHECK(ChassisInit(&steer_ch, kSteerWheel));
+  TEST_CHECK(ChassisSetParams(&steer_ch, 0.25f, 0.25f));
+  SteerSetpoint ssp;
+  const float zero_ang[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  SteerSetpointReset(&ssp, zero_ang);
+  TEST_CHECK(ChassisSetVelocity(&steer_ch, 1.0f, 1.0f, 2.0f));
+
+  // 先用理想目标算各轮总转向角（全为锐角，零翻转）
+  Chassis ideal_steer = steer_ch;
+  TEST_CHECK(ChassisSetWheelAngleFeedback(&ideal_steer, zero_ang));
+  ChassisUpdateState(&ideal_steer);
+
+  TEST_CHECK(SteerSetpointUpdate(&ssp, &steer_ch, 20.0f, 2.0f, 0.15f, 0.01f));
+  float ref_ratio = -1.0f;
+  float max_step = 0.0f;
+  for (int i = 0; i < 4; ++i)
+  {
+    float total_da = MathWrapPi(ideal_steer.state.wheel_angle[i]);
+    float applied_da = MathWrapPi(ssp.wheels.wheel_angle[i]);
+    if (fabsf(applied_da) > max_step)
+    {
+      max_step = fabsf(applied_da);
+    }
+    if (fabsf(total_da) > 0.05f)
+    {
+      float ratio = applied_da / total_da;
+      if (ref_ratio < 0.0f)
+      {
+        ref_ratio = ratio;
+      }
+      TEST_CHECK_NEAR(ratio, ref_ratio, 1e-4);
+    }
+    // 剩余舵角误差 > 0.25 rad 时，align_scale < 1 应抑制驱动速度增量
+    TEST_CHECK(fabsf(ssp.wheels.wheel_speed[i]) <= 0.20f + 1e-4f);
+  }
+  TEST_CHECK_NEAR(max_step, 0.02f, 1e-5);
+
+  // ±90° 滞回测试：当前正向 wheel_speed > 0 且角度为 0，93° 落在 90°+0.15 rad 内不得翻转，105° 才翻转
+  SteerSetpointReset(&ssp, zero_ang);
+  for (int i = 0; i < 4; ++i)
+  {
+    ssp.wheels.wheel_speed[i] = 1.0f;
+  }
+  float ang_93 = 93.0f * ALG_PI_F / 180.0f;
+  TEST_CHECK(ChassisSetVelocity(&steer_ch, cosf(ang_93), sinf(ang_93), 0.0f));
+  TEST_CHECK(SteerSetpointUpdate(&ssp, &steer_ch, 100.0f, 100.0f, 0.15f, 0.01f));
+  TEST_CHECK(ssp.wheels.wheel_angle[0] > 0.0f);
+  TEST_CHECK(ssp.wheels.wheel_speed[0] > 0.0f);
+
+  SteerSetpointReset(&ssp, zero_ang);
+  for (int i = 0; i < 4; ++i)
+  {
+    ssp.wheels.wheel_speed[i] = 1.0f;
+  }
+  float ang_105 = 105.0f * ALG_PI_F / 180.0f;
+  TEST_CHECK(ChassisSetVelocity(&steer_ch, cosf(ang_105), sinf(ang_105), 0.0f));
+  TEST_CHECK(SteerSetpointUpdate(&ssp, &steer_ch, 300.0f, 300.0f, 0.15f, 0.01f));
+  TEST_CHECK(ssp.wheels.wheel_angle[0] < 0.0f);
+  TEST_CHECK(ssp.wheels.wheel_speed[0] < 0.0f);
+
+  // ChassisSpeedKf2D 6 态联合科里奥利融合：高速小陀螺(10 rad/s) + 固联加速度计零偏无泄漏 + 梯形里程计
   ChassisSpeedKfConfig kcfg;
   ChassisSpeedKfConfigInit(&kcfg);
   ChassisSpeedKf2D ckf;
   TEST_CHECK(ChassisSpeedKf2DInit(&ckf, &kcfg));
-  for (int i = 0; i < 200; ++i)
+  const float world_vx_true = 1.5f;
+  const float world_vy_true = -0.5f;
+  const float omega_spin = 10.0f;
+  const float bx_true = 0.35f;
+  const float by_true = -0.25f;
+  const float kf_dt = 0.002f;
+  const int kf_steps = 1500; // 3.0 s，旋转约 4.8 圈
+  float last_yaw = 0.0f;
+  for (int i = 1; i <= kf_steps; ++i)
   {
-    TEST_CHECK(ChassisSpeedKf2DUpdate(&ckf, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false, 0.005f));
+    float t = (float)i * kf_dt;
+    float yaw = omega_spin * t;
+    last_yaw = yaw;
+    float cy = cosf(yaw);
+    float sy = sinf(yaw);
+    float vb_x = cy * world_vx_true + sy * world_vy_true;
+    float vb_y = -sy * world_vx_true + cy * world_vy_true;
+    // 世界系匀速直线运动 => 体坐标系真实惯性加速度为 0，IMU 读数仅为体固联零偏
+    TEST_CHECK(
+        ChassisSpeedKf2DUpdate(&ckf, vb_x, vb_y, bx_true, by_true, omega_spin, yaw, false, kf_dt));
   }
-  TEST_CHECK_NEAR(ckf.vx, 1.0f, 0.05);
-  TEST_CHECK(ckf.world_px > 0.8f);
+  float est_wvx = cosf(last_yaw) * ckf.vx - sinf(last_yaw) * ckf.vy;
+  float est_wvy = sinf(last_yaw) * ckf.vx + cosf(last_yaw) * ckf.vy;
+  TEST_CHECK_NEAR(est_wvx, world_vx_true, 0.05);
+  TEST_CHECK_NEAR(est_wvy, world_vy_true, 0.05);
+  TEST_CHECK_NEAR(ckf.bx, bx_true, 0.05);
+  TEST_CHECK_NEAR(ckf.by, by_true, 0.05);
+  TEST_CHECK_NEAR(ckf.world_px, world_vx_true * (float)kf_steps * kf_dt, 0.15);
+  TEST_CHECK_NEAR(ckf.world_py, world_vy_true * (float)kf_steps * kf_dt, 0.15);
+  for (int r = 0; r < 6; ++r)
+  {
+    TEST_CHECK(ckf.p[r * 6 + r] > 0.0f);
+    for (int c = r + 1; c < 6; ++c)
+    {
+      TEST_CHECK_NEAR(ckf.p[r * 6 + c], ckf.p[c * 6 + r], 1e-6);
+    }
+  }
 
   // 通用 KF: 拒绝 NaN 观测 & 支持 z==NULL 纯预测
   float ws[128];

@@ -330,58 +330,144 @@ bool SteerSetpointUpdate(SteerSetpoint *setpoint, Chassis *chassis, float max_wh
     setpoint->initialized = true;
   }
 
-  // 直接复用当前底盘结构体计算目标，消除旧版 4 个 Chassis 栈拷贝（省 304 B 栈）
-  Chassis target = *chassis;
-  for (uint8_t i = 0U; i < 4U; ++i)
-  {
-    target.wheel_angle_feedback[i] = setpoint->wheels.wheel_angle[i];
-  }
-  target.has_wheel_angle_feedback = true;
-  ChassisUpdateState(&target);
+  // 直接由当前速度指令计算四轮原始矢量（消除 Chassis 栈拷贝并确保 switch_hysteresis 在 ±90° 真正生效）
+  float omega_ly = chassis->velocity.omega * chassis->params.ly;
+  float omega_lx = chassis->velocity.omega * chassis->params.lx;
+  float vx[4] = {
+      chassis->velocity.vx - omega_ly,
+      chassis->velocity.vx - omega_ly,
+      chassis->velocity.vx + omega_ly,
+      chassis->velocity.vx + omega_ly,
+  };
+  float vy[4] = {
+      chassis->velocity.vy + omega_lx,
+      chassis->velocity.vy - omega_lx,
+      chassis->velocity.vy - omega_lx,
+      chassis->velocity.vy + omega_lx,
+  };
 
   float max_dv = (max_wheel_accel > 0.0f) ? (max_wheel_accel * dt) : 0.0f;
   float max_da = (max_steer_rate > 0.0f) ? (max_steer_rate * dt) : 0.0f;
 
-  // 含滞回的选向优化 + 同步步长限制
+  // 1. 逐轮含滞回最短转向选向，并求四轮最慢舵向步数以实现同步到达
+  float want_v[4];
+  float want_a[4];
+  float delta_a[4];
+  float peak_abs_da = 0.0f;
+
   for (uint8_t i = 0U; i < 4U; ++i)
   {
-    float want_v = target.state.wheel_speed[i];
-    float want_a = target.state.wheel_angle[i];
-    float cur_v = setpoint->wheels.wheel_speed[i];
     float cur_a = setpoint->wheels.wheel_angle[i];
+    float cur_v = setpoint->wheels.wheel_speed[i];
+    float speed = sqrtf(vx[i] * vx[i] + vy[i] * vy[i]);
 
-    if (fabsf(want_v) > kSteerWheelSpeedEpsilon)
+    if (isfinite(speed) && speed > kSteerWheelSpeedEpsilon)
     {
-      float delta = MathWrapPi(want_a - cur_a);
-      if (fabsf(delta) > (ALG_HALF_PI_F + switch_hysteresis))
+      float fwd_a = atan2f(vy[i], vx[i]);
+      float rev_a = MathWrapPi(fwd_a + ALG_PI_F);
+      float err_fwd = MathWrapPi(fwd_a - cur_a);
+      float err_rev = MathWrapPi(rev_a - cur_a);
+
+      bool use_rev;
+      if (cur_v > kSteerWheelSpeedEpsilon)
       {
-        want_v = -want_v;
-        want_a = MathWrapPi(want_a + ALG_PI_F);
-        delta = MathWrapPi(want_a - cur_a);
+        use_rev = (fabsf(err_fwd) > (ALG_HALF_PI_F + switch_hysteresis));
       }
-      if (max_da > 0.0f && fabsf(delta) > max_da)
+      else if (cur_v < -kSteerWheelSpeedEpsilon)
       {
-        cur_a = MathWrapPi(cur_a + MathSign(delta) * max_da);
+        use_rev = (fabsf(err_rev) <= (ALG_HALF_PI_F + switch_hysteresis));
       }
       else
       {
-        cur_a = want_a;
+        use_rev = (fabsf(err_rev) < fabsf(err_fwd));
       }
-    }
 
-    float dv = want_v - cur_v;
-    if (max_dv > 0.0f && fabsf(dv) > max_dv)
-    {
-      cur_v += MathSign(dv) * max_dv;
+      if (use_rev)
+      {
+        want_v[i] = -speed;
+        want_a[i] = rev_a;
+        delta_a[i] = err_rev;
+      }
+      else
+      {
+        want_v[i] = speed;
+        want_a[i] = fwd_a;
+        delta_a[i] = err_fwd;
+      }
+
+      float abs_da = fabsf(delta_a[i]);
+      if (abs_da > peak_abs_da)
+      {
+        peak_abs_da = abs_da;
+      }
     }
     else
     {
-      cur_v = want_v;
+      want_v[i] = 0.0f;
+      want_a[i] = cur_a;
+      delta_a[i] = 0.0f;
     }
+  }
 
-    setpoint->wheels.wheel_angle[i] = cur_a;
+  // 2. 四轮舵角同比例时间缩放（避免四轮不同步到达造成瞬时搓地），并计算本拍剩余最大舵角误差
+  float steer_sync = 1.0f;
+  if (max_da > 0.0f && peak_abs_da > max_da)
+  {
+    steer_sync = max_da / peak_abs_da;
+  }
+
+  float next_a[4];
+  float max_rem_err = 0.0f;
+  for (uint8_t i = 0U; i < 4U; ++i)
+  {
+    float cur_a = setpoint->wheels.wheel_angle[i];
+    if (steer_sync < 1.0f)
+    {
+      next_a[i] = MathWrapPi(cur_a + delta_a[i] * steer_sync);
+    }
+    else
+    {
+      next_a[i] = want_a[i];
+    }
+    float rem = fabsf(MathWrapPi(want_a[i] - next_a[i]));
+    if (rem > max_rem_err)
+    {
+      max_rem_err = rem;
+    }
+  }
+
+  // 3. 大转向角误差下平滑减速预转向，且四轮驱动速度增量同步缩放保持推力方向一致
+  float align_scale = 1.0f;
+  if (max_rem_err > 0.25f)
+  {
+    align_scale = fmaxf(cosf(fminf(max_rem_err, ALG_HALF_PI_F)), 0.0f);
+  }
+
+  float dv[4];
+  float peak_abs_dv = 0.0f;
+  for (uint8_t i = 0U; i < 4U; ++i)
+  {
+    float eff_v = want_v[i] * align_scale;
+    dv[i] = eff_v - setpoint->wheels.wheel_speed[i];
+    float abs_dv = fabsf(dv[i]);
+    if (abs_dv > peak_abs_dv)
+    {
+      peak_abs_dv = abs_dv;
+    }
+  }
+
+  float vel_sync = 1.0f;
+  if (max_dv > 0.0f && peak_abs_dv > max_dv)
+  {
+    vel_sync = max_dv / peak_abs_dv;
+  }
+
+  for (uint8_t i = 0U; i < 4U; ++i)
+  {
+    float cur_v = setpoint->wheels.wheel_speed[i] + dv[i] * vel_sync;
+    setpoint->wheels.wheel_angle[i] = next_a[i];
     setpoint->wheels.wheel_speed[i] = cur_v;
-    chassis->state.wheel_angle[i] = cur_a;
+    chassis->state.wheel_angle[i] = next_a[i];
     chassis->state.wheel_speed[i] = cur_v;
   }
 
