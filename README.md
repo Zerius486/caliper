@@ -95,6 +95,8 @@ stm32 flash -B -m    # 编译并烧录后自动开启 921600 串口监视器
 
 ## 文档导航
 
+- [系统总体架构图 (`docs/system_architecture.pdf`)](docs/system_architecture.pdf)
+- [外设挂载与生命周期状态机图 (`docs/peripheral_state_machine.pdf`)](docs/peripheral_state_machine.pdf)
 - [算法原理与数学模型 (`docs/algorithms.md`)](docs/algorithms.md)
 - [应用层接入与二次开发手册 (`docs/manual-application.md`)](docs/manual-application.md)
 

@@ -2,7 +2,7 @@
 
 ## 工程结构
 
-`stm32.toml` 由 `stm32cube_cli`（`stm32 gen`，`>= v1.1.0`）在 `generated/` 生成 HAL 配置、外设/DMA/MPU 初始化、`NOLOAD` 段冷启动清零与链接脚本（FreeRTOS 下默认 `_Min_Heap_Size = 0x0`）；`board/board_main.c` 负责调用 `board_init()` 并启动 FreeRTOS，`third_party/` 提供 FreeRTOS；Caliper 分为四层（`caliper/inc/` 与 `caliper/src/` 下对称组织 `bsp`、`device`、`algorithm`、`app`）：
+`stm32.toml` 由 `stm32cube_cli`（`stm32 gen`，`>= v1.1.0`）在 `generated/` 生成 HAL 配置、外设/DMA/MPU 初始化、`NOLOAD` 段冷启动清零与链接脚本（FreeRTOS 下默认 `_Min_Heap_Size = 0x0`）；`board/board_main.c` 负责调用 `board_init()` 并启动 FreeRTOS，`third_party/` 提供 FreeRTOS；Caliper 分为四层（详见[系统总体架构图](system_architecture.pdf)，`caliper/inc/` 与 `caliper/src/` 下对称组织 `bsp`、`device`、`algorithm`、`app`）：
 
 | 层 | 职责 |
 | --- | --- |
