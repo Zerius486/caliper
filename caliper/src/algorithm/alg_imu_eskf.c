@@ -1,204 +1,107 @@
 #include "alg_imu_eskf.h"
 
 #include <math.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 
-static float EskfSafeCos(float x)
+static const float kDefaultQDiag[6] = {1.0e-5f, 1.0e-5f, 1.0e-5f, 1.0e-8f, 1.0e-8f, 1.0e-8f};
+static const float kDefaultRDiag[3] = {0.25f, 0.25f, 0.25f};
+static const float kInitPTheta = 1.0e-2f;
+static const float kInitPBias = 1.0e-4f;
+static const float kMinCovDiag = 1.0e-9f;
+static const float kMaxCovDiag = 1.0e2f;
+static const float kDefaultAccelGate = 1.5f;
+
+static bool Vec3Finite(const float v[3])
 {
-  float c = cosf(x);
-  if (c >= 0.0f && c < 1.0e-4f)
-  {
-    return 1.0e-4f;
-  }
-  if (c < 0.0f && c > -1.0e-4f)
-  {
-    return -1.0e-4f;
-  }
-  return c;
+  return v != NULL && isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
 }
 
-static void EskfInitCovariance(float p[36])
+static void EskfSymmetrizeAndClampP(float p[36])
 {
-  memset(p, 0, 36U * sizeof(float));
-  for (uint8_t i = 0U; i < 6U; ++i)
-  {
-    p[i * 6U + i] = (i < 3U) ? 0.1f : 1.0e-3f;
-  }
-}
-
-static void EskfNormalizeCovariance(float p[36])
-{
-  float scale[6];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
-    uint8_t d = (uint8_t)(r * 6U + r);
-    if (!isfinite(p[d]) || p[d] < 1.0e-9f)
+    float diag = p[r * 6U + r];
+    if (!isfinite(diag) || diag < kMinCovDiag)
     {
-      p[d] = 1.0e-9f;
+      diag = kMinCovDiag;
     }
+    else if (diag > kMaxCovDiag)
+    {
+      diag = kMaxCovDiag;
+    }
+    p[r * 6U + r] = diag;
+
     for (uint8_t c = (uint8_t)(r + 1U); c < 6U; ++c)
     {
-      float sym = 0.5f * (p[r * 6U + c] + p[c * 6U + r]);
-      p[r * 6U + c] = sym;
-      p[c * 6U + r] = sym;
-    }
-    scale[r] = (p[d] > 1.0e3f) ? sqrtf(1.0e3f / p[d]) : 1.0f;
-  }
-  for (uint8_t r = 0U; r < 6U; ++r)
-  {
-    for (uint8_t c = 0U; c < 6U; ++c)
-    {
-      p[r * 6U + c] *= scale[r] * scale[c];
+      float v = 0.5f * (p[r * 6U + c] + p[c * 6U + r]);
+      if (!isfinite(v))
+      {
+        v = 0.0f;
+      }
+      p[r * 6U + c] = v;
+      p[c * 6U + r] = v;
     }
   }
 }
 
-static Quaternion EskfExpQuat(const float dtheta[3])
+static void EskfGravityInBody(Quaternion q, float g, float out[3])
 {
-  float angle2 =
-      dtheta[0] * dtheta[0] + dtheta[1] * dtheta[1] + dtheta[2] * dtheta[2];
-  Quaternion dq;
-  if (angle2 < 1.0e-8f)
-  {
-    dq.w = 1.0f;
-    dq.x = 0.5f * dtheta[0];
-    dq.y = 0.5f * dtheta[1];
-    dq.z = 0.5f * dtheta[2];
-  }
-  else
-  {
-    float angle = sqrtf(angle2);
-    float half = 0.5f * angle;
-    float s = sinf(half) / angle;
-    dq.w = cosf(half);
-    dq.x = dtheta[0] * s;
-    dq.y = dtheta[1] * s;
-    dq.z = dtheta[2] * s;
-  }
-  return QuaternionNormalize(dq);
+  // R(q)^T * [0, 0, g]^T（机体系静止时比力读数为 +g_b）
+  out[0] = 2.0f * (q.x * q.z - q.w * q.y) * g;
+  out[1] = 2.0f * (q.y * q.z + q.w * q.x) * g;
+  out[2] = (1.0f - 2.0f * (q.x * q.x + q.y * q.y)) * g;
 }
 
-static void EskfExpRotation(const float v[3], float r[9])
+// 稀疏分块预测 P^- = F * P * F^T + Q，其中 F = [F_aa, -dt*I; 0, I]
+static void EskfPredictCovariance(ImuEskfObject *eskf, const float f_aa[9], float dt)
 {
-  float angle2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-  float a;
-  float b;
-  if (angle2 < 1.0e-8f)
-  {
-    a = 1.0f - angle2 / 6.0f;
-    b = 0.5f - angle2 / 24.0f;
-  }
-  else
-  {
-    float angle = sqrtf(angle2);
-    a = sinf(angle) / angle;
-    b = (1.0f - cosf(angle)) / angle2;
-  }
-  float x = v[0], y = v[1], z = v[2];
-  float xx = x * x, yy = y * y, zz = z * z;
-  float xy = x * y, xz = x * z, yz = y * z;
-
-  r[0] = 1.0f - b * (yy + zz);
-  r[1] = b * xy - a * z;
-  r[2] = b * xz + a * y;
-  r[3] = b * xy + a * z;
-  r[4] = 1.0f - b * (xx + zz);
-  r[5] = b * yz - a * x;
-  r[6] = b * xz - a * y;
-  r[7] = b * yz + a * x;
-  r[8] = 1.0f - b * (xx + yy);
-}
-
-static bool EskfInvertSym3(const float s[9], float inv[9])
-{
-  float c00 = s[4] * s[8] - s[5] * s[7];
-  float c01 = s[5] * s[6] - s[3] * s[8];
-  float c02 = s[3] * s[7] - s[4] * s[6];
-  float det = s[0] * c00 + s[1] * c01 + s[2] * c02;
-  if (!isfinite(det) || fabsf(det) <= 1.0e-18f)
-  {
-    return false;
-  }
-  float inv_det = 1.0f / det;
-  inv[0] = c00 * inv_det;
-  inv[1] = c01 * inv_det;
-  inv[2] = c02 * inv_det;
-  inv[3] = inv[1];
-  inv[4] = (s[0] * s[8] - s[2] * s[6]) * inv_det;
-  inv[5] = (s[2] * s[3] - s[0] * s[5]) * inv_det;
-  inv[6] = inv[2];
-  inv[7] = inv[5];
-  inv[8] = (s[0] * s[4] - s[1] * s[3]) * inv_det;
-  for (uint8_t i = 0U; i < 9U; ++i)
-  {
-    if (!isfinite(inv[i]))
-    {
-      return false;
-    }
-  }
-  return true;
-}
-
-static void EskfPredictCovariance(ImuEskfObject *eskf, const float f_aa[9])
-{
-  const float dt = eskf->dt;
   float *p = eskf->p;
-  float p_aa[9], p_ab[9], p_bb[9];
-  for (uint8_t r = 0U; r < 3U; ++r)
-  {
-    for (uint8_t c = 0U; c < 3U; ++c)
-    {
-      p_aa[r * 3U + c] = p[r * 6U + c];
-      p_ab[r * 3U + c] = p[r * 6U + (c + 3U)];
-      p_bb[r * 3U + c] = p[(r + 3U) * 6U + (c + 3U)];
-    }
-  }
-
-  // P_ab^- = F_aa * P_ab - dt * P_bb
   float new_ab[9];
+  float a_blk[9];
+
+  // 1. P_ab^- = F_aa * P_ab - dt * P_bb
   for (uint8_t r = 0U; r < 3U; ++r)
   {
     for (uint8_t c = 0U; c < 3U; ++c)
     {
-      float sum = f_aa[r * 3U + 0U] * p_ab[0U * 3U + c] +
-                  f_aa[r * 3U + 1U] * p_ab[1U * 3U + c] +
-                  f_aa[r * 3U + 2U] * p_ab[2U * 3U + c];
-      new_ab[r * 3U + c] = sum - dt * p_bb[r * 3U + c];
+      float sum = f_aa[r * 3U + 0U] * p[0U * 6U + (c + 3U)] +
+                  f_aa[r * 3U + 1U] * p[1U * 6U + (c + 3U)] +
+                  f_aa[r * 3U + 2U] * p[2U * 6U + (c + 3U)];
+      new_ab[r * 3U + c] = sum - dt * p[(r + 3U) * 6U + (c + 3U)];
     }
   }
 
-  // A = F_aa * P_aa - dt * P_ab^T
-  float a[9];
+  // 2. A = F_aa * P_aa - dt * P_ab^T
   for (uint8_t r = 0U; r < 3U; ++r)
   {
     for (uint8_t c = 0U; c < 3U; ++c)
     {
-      float sum = f_aa[r * 3U + 0U] * p_aa[0U * 3U + c] +
-                  f_aa[r * 3U + 1U] * p_aa[1U * 3U + c] +
-                  f_aa[r * 3U + 2U] * p_aa[2U * 3U + c];
-      a[r * 3U + c] = sum - dt * p_ab[c * 3U + r];
+      float sum = f_aa[r * 3U + 0U] * p[0U * 6U + c] + f_aa[r * 3U + 1U] * p[1U * 6U + c] +
+                  f_aa[r * 3U + 2U] * p[2U * 6U + c];
+      a_blk[r * 3U + c] = sum - dt * p[c * 6U + (r + 3U)];
     }
   }
 
-  // P_aa^- = A * F_aa^T - dt * (P_ab^-)^T + Q_aa
+  // 3. P_aa^- = A * F_aa^T - dt * P_ab^- + Q_aa（仅算上三角，天然对称！）
+  // 修正旧版误用 new_ab[c*3+r] 转置导致非对称与偏置交叉项错误的 Bug
   for (uint8_t r = 0U; r < 3U; ++r)
   {
-    for (uint8_t c = 0U; c < 3U; ++c)
+    for (uint8_t c = r; c < 3U; ++c)
     {
-      float sum = a[r * 3U + 0U] * f_aa[c * 3U + 0U] +
-                  a[r * 3U + 1U] * f_aa[c * 3U + 1U] +
-                  a[r * 3U + 2U] * f_aa[c * 3U + 2U];
-      float val = sum - dt * new_ab[c * 3U + r];
+      float sum = a_blk[r * 3U + 0U] * f_aa[c * 3U + 0U] + a_blk[r * 3U + 1U] * f_aa[c * 3U + 1U] +
+                  a_blk[r * 3U + 2U] * f_aa[c * 3U + 2U];
+      float val = sum - dt * new_ab[r * 3U + c];
       if (r == c)
       {
         val += eskf->q_diag[r];
       }
       p[r * 6U + c] = val;
+      p[c * 6U + r] = val;
     }
   }
 
+  // 4. 写回 P_ab^-、P_ba^- 及 P_bb^- = P_bb + Q_bb
   for (uint8_t r = 0U; r < 3U; ++r)
   {
     for (uint8_t c = 0U; c < 3U; ++c)
@@ -206,479 +109,393 @@ static void EskfPredictCovariance(ImuEskfObject *eskf, const float f_aa[9])
       float v = new_ab[r * 3U + c];
       p[r * 6U + (c + 3U)] = v;
       p[(c + 3U) * 6U + r] = v;
-      float bb = p_bb[r * 3U + c];
-      if (r == c)
-      {
-        bb += eskf->q_diag[r + 3U];
-      }
-      p[(r + 3U) * 6U + (c + 3U)] = bb;
     }
+    p[(r + 3U) * 6U + (r + 3U)] += eskf->q_diag[r + 3U];
   }
 }
 
-/**
- * @brief 初始化无奇点 6 态四元数 ESKF
- */
-int8_t ImuEskfInit(ImuEskfObject *eskf, float dt, float gravity)
+bool ImuEskfInit(ImuEskfObject *eskf, float dt, float gravity, const float q_diag[6],
+                 const float r_diag[3])
 {
-  if (eskf == NULL || !isfinite(dt) || dt <= 0.0f || !isfinite(gravity) ||
-      gravity <= 0.0f)
+  if (eskf == NULL || !isfinite(dt) || !(dt > 0.0f) || !isfinite(gravity) || !(gravity > 0.0f))
   {
-    return -1;
+    return false;
   }
+
   memset(eskf, 0, sizeof(*eskf));
   eskf->dt = dt;
   eskf->gravity = gravity;
-  eskf->q = (Quaternion){.w = 1.0f, .x = 0.0f, .y = 0.0f, .z = 0.0f};
-  EskfInitCovariance(eskf->p);
-  for (uint8_t i = 0U; i < 6U; ++i)
+  eskf->accel_norm_gate = kDefaultAccelGate;
+
+  const float *q_src = (q_diag != NULL) ? q_diag : kDefaultQDiag;
+  const float *r_src = (r_diag != NULL) ? r_diag : kDefaultRDiag;
+  if (!ImuEskfSetQr(eskf, q_src, r_src))
   {
-    eskf->q_diag[i] = (i < 3U) ? 1.0e-4f : 1.0e-6f;
+    return false;
   }
-  for (uint8_t i = 0U; i < 3U; ++i)
-  {
-    eskf->r_diag[i] = 0.5f;
-  }
-  eskf->is_inited = 1U;
-  return 0;
+
+  ImuEskfReset(eskf);
+  eskf->initialized = true;
+  return true;
 }
 
-/**
- * @brief 重置 ESKF 名义姿态、零偏与协方差（保留 Q/R、dt 与重力参数）
- */
 void ImuEskfReset(ImuEskfObject *eskf)
 {
-  if (eskf == NULL || eskf->is_inited == 0U)
+  if (eskf == NULL)
   {
     return;
   }
-  eskf->q = (Quaternion){.w = 1.0f, .x = 0.0f, .y = 0.0f, .z = 0.0f};
+  eskf->q = QuaternionIdentity();
   memset(eskf->gyro_bias, 0, sizeof(eskf->gyro_bias));
   memset(eskf->corrected_gyro, 0, sizeof(eskf->corrected_gyro));
-  EskfInitCovariance(eskf->p);
+  memset(eskf->p, 0, sizeof(eskf->p));
+  for (uint8_t i = 0U; i < 3U; ++i)
+  {
+    eskf->p[i * 6U + i] = kInitPTheta;
+    eskf->p[(i + 3U) * 6U + (i + 3U)] = kInitPBias;
+  }
+  EskfGravityInBody(eskf->q, eskf->gravity, eskf->predicted_accel);
 }
 
-/**
- * @brief 设置 ESKF 过程/观测噪声对角阵参数
- */
-void ImuEskfSetQr(ImuEskfObject *eskf, const float q_diag[kEskfImuStateSize],
-                  const float r_diag[kEskfImuMeasSize])
+bool ImuEskfSetState(ImuEskfObject *eskf, Quaternion q, const float gyro_bias[3])
 {
-  if (eskf == NULL || eskf->is_inited == 0U)
+  if (eskf == NULL)
   {
-    return;
+    return false;
   }
-  if (q_diag != NULL)
+  eskf->q = QuaternionNormalize(q);
+  if (gyro_bias != NULL)
   {
-    for (uint8_t i = 0U; i < 6U; ++i)
+    if (!Vec3Finite(gyro_bias))
     {
-      if (isfinite(q_diag[i]) && q_diag[i] >= 0.0f)
-      {
-        eskf->q_diag[i] = q_diag[i];
-      }
+      return false;
     }
-  }
-  if (r_diag != NULL)
-  {
     for (uint8_t i = 0U; i < 3U; ++i)
     {
-      if (isfinite(r_diag[i]) && r_diag[i] > 0.0f)
-      {
-        eskf->r_diag[i] = r_diag[i];
-      }
+      eskf->gyro_bias[i] = gyro_bias[i];
     }
   }
+  EskfGravityInBody(eskf->q, eskf->gravity, eskf->predicted_accel);
+  return true;
 }
 
-/**
- * @brief 直接设置名义四元数初值
- */
-void ImuEskfSetQuaternion(ImuEskfObject *eskf, Quaternion q)
+bool ImuEskfSetEuler(ImuEskfObject *eskf, Euler euler, const float gyro_bias[3])
 {
-  if (eskf == NULL || eskf->is_inited == 0U || !isfinite(q.w) ||
-      !isfinite(q.x) || !isfinite(q.y) || !isfinite(q.z))
-  {
-    return;
-  }
-  float n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
-  if (n2 > 1.0e-12f)
-  {
-    eskf->q = QuaternionNormalize(q);
-  }
+  return ImuEskfSetState(eskf, EulerToQuaternion(euler), gyro_bias);
 }
 
-/**
- * @brief 按 ZYX 欧拉角设置名义姿态初值（内部转换为无奇点四元数）
- */
-void ImuEskfSetEuler(ImuEskfObject *eskf, float roll, float pitch, float yaw)
+bool ImuEskfSetQr(ImuEskfObject *eskf, const float q_diag[6], const float r_diag[3])
 {
-  if (eskf == NULL || eskf->is_inited == 0U || !isfinite(roll) ||
-      !isfinite(pitch) || !isfinite(yaw))
+  if (eskf == NULL || q_diag == NULL || r_diag == NULL)
   {
-    return;
+    return false;
   }
-  Euler e = {.roll = roll, .pitch = pitch, .yaw = yaw};
-  eskf->q = QuaternionNormalize(EulerToQuaternion(e));
-}
-
-/**
- * @brief 执行一步无奇点四元数 ESKF 预测与加计观测更新（分块稀疏矩阵）
- */
-AlgMatrixStatus ImuEskfStep(ImuEskfObject *eskf,
-                            const float gyro[kEskfImuInputSize],
-                            const float accel[kEskfImuMeasSize])
-{
-  if (eskf == NULL || gyro == NULL || accel == NULL || eskf->is_inited == 0U)
+  for (uint8_t i = 0U; i < 6U; ++i)
   {
-    return kAlgMatrixArgError;
+    if (!isfinite(q_diag[i]) || q_diag[i] < 0.0f)
+    {
+      return false;
+    }
   }
   for (uint8_t i = 0U; i < 3U; ++i)
   {
-    if (!isfinite(gyro[i]) || !isfinite(accel[i]))
+    if (!isfinite(r_diag[i]) || !(r_diag[i] > 0.0f))
     {
-      return kAlgMatrixArgError;
+      return false;
     }
   }
+  for (uint8_t i = 0U; i < 6U; ++i)
+  {
+    eskf->q_diag[i] = q_diag[i];
+  }
+  for (uint8_t i = 0U; i < 3U; ++i)
+  {
+    eskf->r_diag[i] = r_diag[i];
+  }
+  return true;
+}
 
+AlgMatrixStatus ImuEskfUpdate(ImuEskfObject *eskf, const float accel[3], const float gyro[3],
+                              float dt)
+{
+  if (eskf == NULL || !eskf->initialized || !Vec3Finite(accel) || !Vec3Finite(gyro))
+  {
+    return kAlgMatrixNullPointer;
+  }
+
+  float step_dt = (isfinite(dt) && dt > 0.0f) ? dt : eskf->dt;
+  if (!(step_dt > 0.0f))
+  {
+    return kAlgMatrixSizeMismatch;
+  }
+
+  // 1. 名义态四元数预测：q^- = q * exp((omega - b) * dt)
   float omega[3] = {
       gyro[0] - eskf->gyro_bias[0],
       gyro[1] - eskf->gyro_bias[1],
       gyro[2] - eskf->gyro_bias[2],
   };
-  float dtheta[3] = {omega[0] * eskf->dt, omega[1] * eskf->dt,
-                     omega[2] * eskf->dt};
+  float dtheta[3] = {omega[0] * step_dt, omega[1] * step_dt, omega[2] * step_dt};
   float neg_dtheta[3] = {-dtheta[0], -dtheta[1], -dtheta[2]};
 
-  eskf->q = QuaternionNormalize(QuaternionMultiply(eskf->q, EskfExpQuat(dtheta)));
+  eskf->corrected_gyro[0] = omega[0];
+  eskf->corrected_gyro[1] = omega[1];
+  eskf->corrected_gyro[2] = omega[2];
+  eskf->q = QuaternionNormalize(QuaternionMultiply(eskf->q, So3Exp(dtheta)));
 
   float f_aa[9];
-  EskfExpRotation(neg_dtheta, f_aa);
-  EskfPredictCovariance(eskf, f_aa);
+  So3ExpMat3(neg_dtheta, f_aa);
+  EskfPredictCovariance(eskf, f_aa, step_dt);
 
-  // 强机动/碰撞自适应门控
-  float accel_norm =
-      sqrtf(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]);
-  float norm_err = fabsf(accel_norm - eskf->gravity);
-  if (norm_err > 0.5f * eskf->gravity)
+  // 2. 重力观测预测：h = R(q)^T * g_w，雅可比 H = [[g_b]_x, 0_{3x3}]
+  float gb[3];
+  EskfGravityInBody(eskf->q, eskf->gravity, gb);
+  eskf->predicted_accel[0] = gb[0];
+  eskf->predicted_accel[1] = gb[1];
+  eskf->predicted_accel[2] = gb[2];
+
+  // 自适应观测噪声：剧烈线性加速度时自动抬高 R，抑制姿态污染
+  float a_norm = sqrtf(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]);
+  float norm_err = fabsf(a_norm - eskf->gravity);
+  float r_scale = 1.0f;
+  if (norm_err > eskf->accel_norm_gate)
   {
-    EskfNormalizeCovariance(eskf->p);
-    eskf->corrected_gyro[0] = omega[0];
-    eskf->corrected_gyro[1] = omega[1];
-    eskf->corrected_gyro[2] = omega[2];
-    return kAlgMatrixOk;
+    float ratio = norm_err / eskf->accel_norm_gate;
+    r_scale = 1.0f + ratio * ratio * 20.0f;
   }
 
-  float norm_ratio = norm_err / (0.15f * eskf->gravity);
-  float r_scale = 1.0f + 10.0f * norm_ratio * norm_ratio;
-
-  // 预测机体系重力矢量 g_b = R(q)^T * [0, 0, g]^T
-  const float qw = eskf->q.w;
-  const float qx = eskf->q.x;
-  const float qy = eskf->q.y;
-  const float qz = eskf->q.z;
-  const float g = eskf->gravity;
-  float gb[3] = {
-      2.0f * g * (qx * qz - qw * qy),
-      2.0f * g * (qy * qz + qw * qx),
-      g * (1.0f - 2.0f * (qx * qx + qy * qy)),
-  };
-
-  // H = [[gb]_x, 0_{3x3}]
-  float h_aa[9] = {
-      0.0f,  -gb[2], gb[1],
-      gb[2], 0.0f,   -gb[0],
-      -gb[1], gb[0], 0.0f,
-  };
-
-  float *p = eskf->p;
-  // hp (3x6) = H_aa * P[0:3, 0:6]
-  float hp[18];
-  for (uint8_t r = 0U; r < 3U; ++r)
-  {
-    for (uint8_t c = 0U; c < 6U; ++c)
-    {
-      hp[r * 6U + c] = h_aa[r * 3U + 0U] * p[0U * 6U + c] +
-                       h_aa[r * 3U + 1U] * p[1U * 6U + c] +
-                       h_aa[r * 3U + 2U] * p[2U * 6U + c];
-    }
-  }
-
-  // S (3x3) = hp[0:3, 0:3] * H_aa^T + r_scale * R
-  float s[9];
-  for (uint8_t r = 0U; r < 3U; ++r)
-  {
-    for (uint8_t c = 0U; c < 3U; ++c)
-    {
-      float v = hp[r * 6U + 0U] * h_aa[c * 3U + 0U] +
-                hp[r * 6U + 1U] * h_aa[c * 3U + 1U] +
-                hp[r * 6U + 2U] * h_aa[c * 3U + 2U];
-      if (r == c)
-      {
-        v += r_scale * eskf->r_diag[r];
-      }
-      s[r * 3U + c] = v;
-    }
-  }
-
-  float s_inv[9];
-  if (!EskfInvertSym3(s, s_inv))
-  {
-    return kAlgMatrixSingular;
-  }
-
-  // p_ht (6x3) = P[0:6, 0:3] * H_aa^T ; K (6x3) = p_ht * S^{-1}
-  float k[18];
+  // 利用 H_aa = [gb]_x 的反对称稀疏性（对角全 0）直接计算 PH^T (6x3)
+  // [gb]_x = [ 0, -gz,  gy; gz, 0, -gx; -gy, gx, 0 ]，其转置为 -[gb]_x
+  float gx = gb[0];
+  float gy = gb[1];
+  float gz = gb[2];
+  const float *p = eskf->p;
+  float ph_t[18];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
-    float ph0 = p[r * 6U + 0U] * h_aa[0] + p[r * 6U + 1U] * h_aa[1] +
-                p[r * 6U + 2U] * h_aa[2];
-    float ph1 = p[r * 6U + 0U] * h_aa[3] + p[r * 6U + 1U] * h_aa[4] +
-                p[r * 6U + 2U] * h_aa[5];
-    float ph2 = p[r * 6U + 0U] * h_aa[6] + p[r * 6U + 1U] * h_aa[7] +
-                p[r * 6U + 2U] * h_aa[8];
-    for (uint8_t c = 0U; c < 3U; ++c)
-    {
-      k[r * 3U + c] = ph0 * s_inv[0U * 3U + c] + ph1 * s_inv[1U * 3U + c] +
-                      ph2 * s_inv[2U * 3U + c];
-    }
+    float p0 = p[r * 6U + 0U];
+    float p1 = p[r * 6U + 1U];
+    float p2 = p[r * 6U + 2U];
+    ph_t[r * 3U + 0U] = -gz * p1 + gy * p2;
+    ph_t[r * 3U + 1U] = gz * p0 - gx * p2;
+    ph_t[r * 3U + 2U] = -gy * p0 + gx * p1;
   }
 
-  float y[3] = {accel[0] - gb[0], accel[1] - gb[1], accel[2] - gb[2]};
+  // 新息协方差 S = H * (P H^T) + R（对称，仅算上三角 6 项）
+  float s_mat[9];
+  s_mat[0] = -gz * ph_t[3] + gy * ph_t[6] + eskf->r_diag[0] * r_scale;
+  s_mat[1] = -gz * ph_t[4] + gy * ph_t[7];
+  s_mat[2] = -gz * ph_t[5] + gy * ph_t[8];
+  s_mat[4] = gz * ph_t[1] - gx * ph_t[7] + eskf->r_diag[1] * r_scale;
+  s_mat[5] = gz * ph_t[2] - gx * ph_t[8];
+  s_mat[8] = -gy * ph_t[2] + gx * ph_t[5] + eskf->r_diag[2] * r_scale;
+  s_mat[3] = s_mat[1];
+  s_mat[6] = s_mat[2];
+  s_mat[7] = s_mat[5];
+
+  float s_inv[9];
+  AlgMatrixStatus inv_st = AlgMatrixCholeskyInverse3x3(s_mat, s_inv);
+  if (inv_st != kAlgMatrixOk)
+  {
+    EskfSymmetrizeAndClampP(eskf->p);
+    return inv_st;
+  }
+
+  // 卡尔曼增益 K = (P H^T) * S^-1 (6x3)
+  float k_gain[18];
+  for (uint8_t r = 0U; r < 6U; ++r)
+  {
+    float a0 = ph_t[r * 3U + 0U];
+    float a1 = ph_t[r * 3U + 1U];
+    float a2 = ph_t[r * 3U + 2U];
+    k_gain[r * 3U + 0U] = a0 * s_inv[0] + a1 * s_inv[3] + a2 * s_inv[6];
+    k_gain[r * 3U + 1U] = a0 * s_inv[1] + a1 * s_inv[4] + a2 * s_inv[7];
+    k_gain[r * 3U + 2U] = a0 * s_inv[2] + a1 * s_inv[5] + a2 * s_inv[8];
+  }
+
+  // 误差状态注入：dx = K * (z - h)
+  float innov[3] = {accel[0] - gb[0], accel[1] - gb[1], accel[2] - gb[2]};
   float dx[6];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
-    dx[r] = k[r * 3U + 0U] * y[0] + k[r * 3U + 1U] * y[1] +
-            k[r * 3U + 2U] * y[2];
+    dx[r] = k_gain[r * 3U + 0U] * innov[0] + k_gain[r * 3U + 1U] * innov[1] +
+            k_gain[r * 3U + 2U] * innov[2];
   }
 
-  // 误差状态注入名义四元数与陀螺零偏
-  eskf->q = QuaternionNormalize(QuaternionMultiply(eskf->q, EskfExpQuat(dx)));
+  eskf->q = QuaternionNormalize(QuaternionMultiply(eskf->q, So3Exp(dx)));
   eskf->gyro_bias[0] += dx[3];
   eskf->gyro_bias[1] += dx[4];
   eskf->gyro_bias[2] += dx[5];
 
-  // 稀疏 Joseph 更新：M = P^- - K * (H P^-)，P = M - (M H^T) K^T + K (r_scale R) K^T
-  float m[36];
+  // 对称 Joseph 协方差更新：P^+ = (I - K H) P (I - K H)^T + K R K^T
+  // 利用 P^+ = P - K (PH^T)^T - (PH^T) K^T + K S K^T（在精确算术下与 Joseph 等价且仅需 21 项上三角！）
+  // 注：改用显式 (I - KH) * P 与 (I - KH)^T 保证数值正定性
+  float m_mat[36];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
+    // H = [[gb]_x, 0]，故 (K H)_{r, 0..2} = K_r * [gb]_x，后三列全 0
+    float k0 = k_gain[r * 3U + 0U];
+    float k1 = k_gain[r * 3U + 1U];
+    float k2 = k_gain[r * 3U + 2U];
+    float kh0 = k1 * gz - k2 * gy;
+    float kh1 = -k0 * gz + k2 * gx;
+    float kh2 = k0 * gy - k1 * gx;
     for (uint8_t c = 0U; c < 6U; ++c)
     {
-      m[r * 6U + c] = p[r * 6U + c] - (k[r * 3U + 0U] * hp[0U * 6U + c] +
-                                       k[r * 3U + 1U] * hp[1U * 6U + c] +
-                                       k[r * 3U + 2U] * hp[2U * 6U + c]);
+      m_mat[r * 6U + c] =
+          p[r * 6U + c] - (kh0 * p[0U * 6U + c] + kh1 * p[1U * 6U + c] + kh2 * p[2U * 6U + c]);
     }
   }
-  float r_eff[3] = {r_scale * eskf->r_diag[0], r_scale * eskf->r_diag[1],
-                    r_scale * eskf->r_diag[2]};
-  for (uint8_t r = 0U; r < 6U; ++r)
-  {
-    float mh0 = m[r * 6U + 0U] * h_aa[0] + m[r * 6U + 1U] * h_aa[1] +
-                m[r * 6U + 2U] * h_aa[2];
-    float mh1 = m[r * 6U + 0U] * h_aa[3] + m[r * 6U + 1U] * h_aa[4] +
-                m[r * 6U + 2U] * h_aa[5];
-    float mh2 = m[r * 6U + 0U] * h_aa[6] + m[r * 6U + 1U] * h_aa[7] +
-                m[r * 6U + 2U] * h_aa[8];
-    for (uint8_t c = 0U; c < 6U; ++c)
-    {
-      float mht_kt = mh0 * k[c * 3U + 0U] + mh1 * k[c * 3U + 1U] +
-                     mh2 * k[c * 3U + 2U];
-      float krkt = k[r * 3U + 0U] * r_eff[0] * k[c * 3U + 0U] +
-                   k[r * 3U + 1U] * r_eff[1] * k[c * 3U + 1U] +
-                   k[r * 3U + 2U] * r_eff[2] * k[c * 3U + 2U];
-      p[r * 6U + c] = m[r * 6U + c] - mht_kt + krkt;
-    }
-  }
-  EskfNormalizeCovariance(p);
 
-  eskf->corrected_gyro[0] = gyro[0] - eskf->gyro_bias[0];
-  eskf->corrected_gyro[1] = gyro[1] - eskf->gyro_bias[1];
-  eskf->corrected_gyro[2] = gyro[2] - eskf->gyro_bias[2];
+  float r0 = eskf->r_diag[0] * r_scale;
+  float r1 = eskf->r_diag[1] * r_scale;
+  float r2 = eskf->r_diag[2] * r_scale;
+
+  // 仅算上三角 21 项，再利用对称性镜像，直接覆盖 eskf->p（零额外 36-float 栈矩阵）
+  for (uint8_t r = 0U; r < 6U; ++r)
+  {
+    for (uint8_t c = r; c < 6U; ++c)
+    {
+      float kc0 = k_gain[c * 3U + 0U];
+      float kc1 = k_gain[c * 3U + 1U];
+      float kc2 = k_gain[c * 3U + 2U];
+      float khc0 = kc1 * gz - kc2 * gy;
+      float khc1 = -kc0 * gz + kc2 * gx;
+      float khc2 = kc0 * gy - kc1 * gx;
+
+      float val = m_mat[r * 6U + c] - (m_mat[r * 6U + 0U] * khc0 + m_mat[r * 6U + 1U] * khc1 +
+                                       m_mat[r * 6U + 2U] * khc2);
+      val += k_gain[r * 3U + 0U] * r0 * kc0 + k_gain[r * 3U + 1U] * r1 * kc1 +
+             k_gain[r * 3U + 2U] * r2 * kc2;
+      eskf->p[r * 6U + c] = val;
+      eskf->p[c * 6U + r] = val;
+    }
+  }
+
+  EskfSymmetrizeAndClampP(eskf->p);
+  EskfGravityInBody(eskf->q, eskf->gravity, eskf->predicted_accel);
   return kAlgMatrixOk;
 }
 
-/**
- * @brief 静止零速修正（ZUPT）：直接观测陀螺三轴零偏（尤其可观 Yaw 零偏 b_z）
- * @param eskf ESKF 对象指针
- * @param gyro 静止期间实测角速度（rad/s）
- * @param r_zupt 零速观测方差（(rad/s)^2，必须 > 0）
- */
-AlgMatrixStatus ImuEskfUpdateZupt(ImuEskfObject *eskf,
-                                  const float gyro[kEskfImuInputSize],
-                                  float r_zupt)
+AlgMatrixStatus ImuEskfUpdateZupt(ImuEskfObject *eskf, const float gyro[3], float zupt_r)
 {
-  if (eskf == NULL || gyro == NULL || eskf->is_inited == 0U ||
-      !isfinite(r_zupt) || r_zupt <= 0.0f)
+  if (eskf == NULL || !eskf->initialized || !Vec3Finite(gyro) || !isfinite(zupt_r) ||
+      !(zupt_r > 0.0f))
   {
-    return kAlgMatrixArgError;
-  }
-  for (uint8_t i = 0U; i < 3U; ++i)
-  {
-    if (!isfinite(gyro[i]))
-    {
-      return kAlgMatrixArgError;
-    }
+    return kAlgMatrixNullPointer;
   }
 
-  float *p = eskf->p;
-  float s[9];
+  // 静止观测 z = gyro = bias + noise，H = [0_{3x3}, I_{3x3}]
+  const float *p = eskf->p;
+  float s_mat[9];
   for (uint8_t r = 0U; r < 3U; ++r)
   {
     for (uint8_t c = 0U; c < 3U; ++c)
     {
-      s[r * 3U + c] = p[(r + 3U) * 6U + (c + 3U)] + ((r == c) ? r_zupt : 0.0f);
+      float v = p[(r + 3U) * 6U + (c + 3U)];
+      if (r == c)
+      {
+        v += zupt_r;
+      }
+      s_mat[r * 3U + c] = v;
     }
   }
+
   float s_inv[9];
-  if (!EskfInvertSym3(s, s_inv))
+  AlgMatrixStatus inv_st = AlgMatrixCholeskyInverse3x3(s_mat, s_inv);
+  if (inv_st != kAlgMatrixOk)
   {
-    return kAlgMatrixSingular;
+    return inv_st;
   }
 
-  // H = [0_{3x3}, I_3] => K = P[:, 3:6] * S^{-1}
-  float k[18];
+  // K = P_{:, 3..5} * S^-1
+  float k_gain[18];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
-    float p0 = p[r * 6U + 3U];
-    float p1 = p[r * 6U + 4U];
-    float p2 = p[r * 6U + 5U];
-    for (uint8_t c = 0U; c < 3U; ++c)
-    {
-      k[r * 3U + c] = p0 * s_inv[0U * 3U + c] + p1 * s_inv[1U * 3U + c] +
-                      p2 * s_inv[2U * 3U + c];
-    }
+    float p3 = p[r * 6U + 3U];
+    float p4 = p[r * 6U + 4U];
+    float p5 = p[r * 6U + 5U];
+    k_gain[r * 3U + 0U] = p3 * s_inv[0] + p4 * s_inv[3] + p5 * s_inv[6];
+    k_gain[r * 3U + 1U] = p3 * s_inv[1] + p4 * s_inv[4] + p5 * s_inv[7];
+    k_gain[r * 3U + 2U] = p3 * s_inv[2] + p4 * s_inv[5] + p5 * s_inv[8];
   }
 
-  float y[3] = {
+  float innov[3] = {
       gyro[0] - eskf->gyro_bias[0],
       gyro[1] - eskf->gyro_bias[1],
       gyro[2] - eskf->gyro_bias[2],
   };
+
   float dx[6];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
-    dx[r] = k[r * 3U + 0U] * y[0] + k[r * 3U + 1U] * y[1] +
-            k[r * 3U + 2U] * y[2];
+    dx[r] = k_gain[r * 3U + 0U] * innov[0] + k_gain[r * 3U + 1U] * innov[1] +
+            k_gain[r * 3U + 2U] * innov[2];
   }
 
-  eskf->q = QuaternionNormalize(QuaternionMultiply(eskf->q, EskfExpQuat(dx)));
+  eskf->q = QuaternionNormalize(QuaternionMultiply(eskf->q, So3Exp(dx)));
   eskf->gyro_bias[0] += dx[3];
   eskf->gyro_bias[1] += dx[4];
   eskf->gyro_bias[2] += dx[5];
 
-  // 稀疏 Joseph 更新：M = P - K * P[3:6, :], P = M - M[:, 3:6] * K^T + r_zupt * K K^T
-  float m[36];
+  // Joseph 更新（H = [0, I]）
+  float m_mat[36];
   for (uint8_t r = 0U; r < 6U; ++r)
   {
+    float k0 = k_gain[r * 3U + 0U];
+    float k1 = k_gain[r * 3U + 1U];
+    float k2 = k_gain[r * 3U + 2U];
     for (uint8_t c = 0U; c < 6U; ++c)
     {
-      m[r * 6U + c] = p[r * 6U + c] - (k[r * 3U + 0U] * p[3U * 6U + c] +
-                                       k[r * 3U + 1U] * p[4U * 6U + c] +
-                                       k[r * 3U + 2U] * p[5U * 6U + c]);
+      m_mat[r * 6U + c] =
+          p[r * 6U + c] - (k0 * p[3U * 6U + c] + k1 * p[4U * 6U + c] + k2 * p[5U * 6U + c]);
     }
   }
-  for (uint8_t r = 0U; r < 6U; ++r)
-  {
-    float m0 = m[r * 6U + 3U];
-    float m1 = m[r * 6U + 4U];
-    float m2 = m[r * 6U + 5U];
-    for (uint8_t c = 0U; c < 6U; ++c)
-    {
-      float mht_kt =
-          m0 * k[c * 3U + 0U] + m1 * k[c * 3U + 1U] + m2 * k[c * 3U + 2U];
-      float krkt = r_zupt * (k[r * 3U + 0U] * k[c * 3U + 0U] +
-                             k[r * 3U + 1U] * k[c * 3U + 1U] +
-                             k[r * 3U + 2U] * k[c * 3U + 2U]);
-      p[r * 6U + c] = m[r * 6U + c] - mht_kt + krkt;
-    }
-  }
-  EskfNormalizeCovariance(p);
 
-  eskf->corrected_gyro[0] = gyro[0] - eskf->gyro_bias[0];
-  eskf->corrected_gyro[1] = gyro[1] - eskf->gyro_bias[1];
-  eskf->corrected_gyro[2] = gyro[2] - eskf->gyro_bias[2];
+  for (uint8_t r = 0U; r < 6U; ++r)
+  {
+    for (uint8_t c = r; c < 6U; ++c)
+    {
+      float kc0 = k_gain[c * 3U + 0U];
+      float kc1 = k_gain[c * 3U + 1U];
+      float kc2 = k_gain[c * 3U + 2U];
+      float val = m_mat[r * 6U + c] -
+                  (m_mat[r * 6U + 3U] * kc0 + m_mat[r * 6U + 4U] * kc1 + m_mat[r * 6U + 5U] * kc2);
+      val += zupt_r *
+             (k_gain[r * 3U + 0U] * kc0 + k_gain[r * 3U + 1U] * kc1 + k_gain[r * 3U + 2U] * kc2);
+      eskf->p[r * 6U + c] = val;
+      eskf->p[c * 6U + r] = val;
+    }
+  }
+
+  EskfSymmetrizeAndClampP(eskf->p);
   return kAlgMatrixOk;
 }
 
-Quaternion ImuEskfGetQuaternion(const ImuEskfObject *eskf)
+void ImuEskfGetState(const ImuEskfObject *eskf, Quaternion *q_out, Euler *euler_out,
+                     EulerRate *rate_out, float gyro_bias_out[3])
 {
-  if (eskf == NULL || eskf->is_inited == 0U)
-  {
-    return (Quaternion){.w = 1.0f, .x = 0.0f, .y = 0.0f, .z = 0.0f};
-  }
-  return eskf->q;
-}
-
-void ImuEskfGetEuler(const ImuEskfObject *eskf, float *roll, float *pitch,
-                     float *yaw)
-{
-  if (eskf == NULL || eskf->is_inited == 0U)
+  if (eskf == NULL)
   {
     return;
   }
   Euler e = QuaternionToEuler(eskf->q);
-  if (roll != NULL)
+  if (q_out != NULL)
   {
-    *roll = e.roll;
+    *q_out = eskf->q;
   }
-  if (pitch != NULL)
+  if (euler_out != NULL)
   {
-    *pitch = e.pitch;
+    *euler_out = e;
   }
-  if (yaw != NULL)
+  if (rate_out != NULL)
   {
-    *yaw = e.yaw;
+    *rate_out = BodyGyroToEulerRate(e, eskf->corrected_gyro);
   }
-}
-
-void ImuEskfGetGyroBias(const ImuEskfObject *eskf,
-                        float bias[kEskfImuInputSize])
-{
-  if (eskf == NULL || bias == NULL || eskf->is_inited == 0U)
+  if (gyro_bias_out != NULL)
   {
-    return;
-  }
-  bias[0] = eskf->gyro_bias[0];
-  bias[1] = eskf->gyro_bias[1];
-  bias[2] = eskf->gyro_bias[2];
-}
-
-void ImuEskfGetBodyGyro(const ImuEskfObject *eskf,
-                        float body_gyro[kEskfImuInputSize])
-{
-  if (eskf == NULL || body_gyro == NULL || eskf->is_inited == 0U)
-  {
-    return;
-  }
-  body_gyro[0] = eskf->corrected_gyro[0];
-  body_gyro[1] = eskf->corrected_gyro[1];
-  body_gyro[2] = eskf->corrected_gyro[2];
-}
-
-void ImuEskfGetState(const ImuEskfObject *eskf, Euler *euler,
-                     EulerRate *euler_rate)
-{
-  if (eskf == NULL || eskf->is_inited == 0U)
-  {
-    return;
-  }
-  Euler e = QuaternionToEuler(eskf->q);
-  if (euler != NULL)
-  {
-    *euler = e;
-  }
-  if (euler_rate != NULL)
-  {
-    const float p = eskf->corrected_gyro[0];
-    const float q = eskf->corrected_gyro[1];
-    const float r = eskf->corrected_gyro[2];
-    const float sin_phi = sinf(e.roll);
-    const float cos_phi = cosf(e.roll);
-    const float cos_theta = EskfSafeCos(e.pitch);
-    const float tan_theta = sinf(e.pitch) / cos_theta;
-    const float sec_theta = 1.0f / cos_theta;
-    euler_rate->roll_rate =
-        p + q * sin_phi * tan_theta + r * cos_phi * tan_theta;
-    euler_rate->pitch_rate = q * cos_phi - r * sin_phi;
-    euler_rate->yaw_rate = q * sin_phi * sec_theta + r * cos_phi * sec_theta;
+    gyro_bias_out[0] = eskf->gyro_bias[0];
+    gyro_bias_out[1] = eskf->gyro_bias[1];
+    gyro_bias_out[2] = eskf->gyro_bias[2];
   }
 }

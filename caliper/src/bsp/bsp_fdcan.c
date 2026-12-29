@@ -1,278 +1,419 @@
 #include "bsp_fdcan.h"
 
-#include <stdint.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "bsp_critical.h"
-#include "stm32h7xx_hal.h"
+#include "bsp_time.h"
 
-// FDCAN对象实例
-FdcanObject g_fdcan_object[kFdcanNbr] = {0};
+enum
+{
+  kBspFdcanMaxStdId = 0x7FFU,
+  kBspFdcanMaxDlc = 8U,
+  kBspFdcanBusOffBackoffMs = 100U,
+};
 
-/**
- * @brief 获取已绑定FDCAN句柄的对象实例索引
- * @param hfdcan FDCAN句柄
- * @return FDCAN对象实例索引，0xFF表示未找到或无效
- */
-static uint8_t FdcanIndex(FDCAN_HandleTypeDef *hfdcan)
+typedef struct
+{
+  uint32_t std_id;
+  uint32_t id_mask;
+  BspFdcanRxCallback callback;
+  void *ctx;
+  bool active;
+} BspFdcanRxSlot;
+
+struct BspFdcanBus
+{
+  FDCAN_HandleTypeDef *hfdcan;
+  BspFdcanRxSlot rx_slots[kBspFdcanMaxRxSlots];
+  volatile uint32_t tx_ok_count;
+  volatile uint32_t tx_dropped_count;
+  volatile uint32_t rx_frame_count;
+  volatile uint32_t rx_lost_count;
+  volatile uint32_t bus_off_count;
+  volatile uint32_t error_passive_count;
+  volatile uint32_t last_bus_off_ms;
+  volatile bool bus_off_active;
+  bool initialized;
+};
+
+static struct BspFdcanBus s_fdcan_buses[kBspFdcanCount] = {0};
+
+static struct BspFdcanBus *BspFdcanFindByHandle(const FDCAN_HandleTypeDef *hfdcan)
 {
   if (hfdcan == NULL)
   {
-    return 0xFFU;
+    return NULL;
   }
-  for (uint8_t i = 0U; i < (uint8_t)kFdcanNbr; ++i)
+  for (uint32_t i = 0U; i < (uint32_t)kBspFdcanCount; ++i)
   {
-    if (g_fdcan_object[i].hfdcan == hfdcan)
+    if (s_fdcan_buses[i].initialized && s_fdcan_buses[i].hfdcan == hfdcan)
     {
-      return i;
+      return &s_fdcan_buses[i];
     }
   }
-  return 0xFFU;
+  return NULL;
 }
 
-static uint8_t FdcanFindOrAllocIndex(FDCAN_HandleTypeDef *hfdcan)
+static uint32_t BspFdcanDlcToHal(uint8_t dlc)
 {
-  if (hfdcan == NULL)
+  switch (dlc)
   {
-    return 0xFFU;
+  case 0U:
+    return FDCAN_DLC_BYTES_0;
+  case 1U:
+    return FDCAN_DLC_BYTES_1;
+  case 2U:
+    return FDCAN_DLC_BYTES_2;
+  case 3U:
+    return FDCAN_DLC_BYTES_3;
+  case 4U:
+    return FDCAN_DLC_BYTES_4;
+  case 5U:
+    return FDCAN_DLC_BYTES_5;
+  case 6U:
+    return FDCAN_DLC_BYTES_6;
+  case 7U:
+    return FDCAN_DLC_BYTES_7;
+  default:
+    return FDCAN_DLC_BYTES_8;
   }
-  uint32_t primask = BspEnterCritical();
-  uint8_t empty_index = 0xFFU;
-  for (uint8_t i = 0U; i < (uint8_t)kFdcanNbr; ++i)
-  {
-    if (g_fdcan_object[i].hfdcan == hfdcan)
-    {
-      BspExitCritical(primask);
-      return i;
-    }
-    if (empty_index == 0xFFU && g_fdcan_object[i].hfdcan == NULL)
-    {
-      empty_index = i;
-    }
-  }
-  if (empty_index != 0xFFU)
-  {
-    g_fdcan_object[empty_index].hfdcan = hfdcan;
-  }
-  BspExitCritical(primask);
-  return empty_index;
 }
 
-static uint32_t FdcanLengthToDlc(uint32_t length)
+static uint8_t BspFdcanHalToDlc(uint32_t hal_dlc)
 {
-  static const uint32_t kClassicCanDlc[] = {
-      FDCAN_DLC_BYTES_0, FDCAN_DLC_BYTES_1, FDCAN_DLC_BYTES_2,
-      FDCAN_DLC_BYTES_3, FDCAN_DLC_BYTES_4, FDCAN_DLC_BYTES_5,
-      FDCAN_DLC_BYTES_6, FDCAN_DLC_BYTES_7, FDCAN_DLC_BYTES_8,
-  };
-
-  if (length > 8U)
+  switch (hal_dlc)
   {
-    length = 8U;
+  case FDCAN_DLC_BYTES_0:
+    return 0U;
+  case FDCAN_DLC_BYTES_1:
+    return 1U;
+  case FDCAN_DLC_BYTES_2:
+    return 2U;
+  case FDCAN_DLC_BYTES_3:
+    return 3U;
+  case FDCAN_DLC_BYTES_4:
+    return 4U;
+  case FDCAN_DLC_BYTES_5:
+    return 5U;
+  case FDCAN_DLC_BYTES_6:
+    return 6U;
+  case FDCAN_DLC_BYTES_7:
+    return 7U;
+  case FDCAN_DLC_BYTES_8:
+    return 8U;
+  default:
+    return 8U;
   }
-  return kClassicCanDlc[length];
 }
 
-/**
- * @brief 配置FDCAN过滤器，接收所有标准帧
- * @param hfdcan FDCAN句柄
- */
-static void FdcanFilterConfigAll(FDCAN_HandleTypeDef *hfdcan)
+BspFdcanBus *BspFdcanInit(BspFdcanId id, FDCAN_HandleTypeDef *hfdcan)
 {
-  uint32_t index = FdcanIndex(hfdcan);
-  if (index == 0xFFU)
+  if ((uint32_t)id >= (uint32_t)kBspFdcanCount || hfdcan == NULL)
   {
-    return;
-  }
-
-  FDCAN_FilterTypeDef filter_config = {0};
-  filter_config.IdType = FDCAN_STANDARD_ID;
-  filter_config.FilterIndex = 0;
-  filter_config.FilterType = FDCAN_FILTER_MASK;
-  filter_config.FilterConfig = (g_fdcan_object[index].fifo_active == 1U)
-                                   ? FDCAN_FILTER_TO_RXFIFO1
-                                   : FDCAN_FILTER_TO_RXFIFO0;
-  filter_config.FilterID1 = 0x0000U;
-  filter_config.FilterID2 = 0x0000U;
-  (void)HAL_FDCAN_ConfigFilter(hfdcan, &filter_config);
-}
-
-/**
- * @brief 配置全局过滤器
- * @param hfdcan FDCAN句柄
- */
-static void FdcanGlobalFilterConfig(FDCAN_HandleTypeDef *hfdcan)
-{
-  (void)HAL_FDCAN_ConfigGlobalFilter(hfdcan, FDCAN_REJECT, FDCAN_REJECT,
-                                     FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE);
-}
-
-/**
- * @brief 初始化FDCAN对象实例
- * @param hfdcan FDCAN句柄
- * @param callback 接收回调函数指针
- */
-void FdcanInit(FDCAN_HandleTypeDef *hfdcan, FdcanRxCallback callback)
-{
-  uint32_t index = FdcanFindOrAllocIndex(hfdcan);
-  if (index == 0xFFU)
-  {
-    return;
+    return NULL;
   }
 
-  g_fdcan_object[index].hfdcan = hfdcan;
-  g_fdcan_object[index].tx_header.IdType = FDCAN_STANDARD_ID;
-  g_fdcan_object[index].tx_header.TxFrameType = FDCAN_DATA_FRAME;
-  g_fdcan_object[index].tx_header.DataLength = FDCAN_DLC_BYTES_8;
-  g_fdcan_object[index].tx_header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-  g_fdcan_object[index].tx_header.BitRateSwitch = FDCAN_BRS_OFF;
-  g_fdcan_object[index].tx_header.FDFormat = FDCAN_CLASSIC_CAN;
-  g_fdcan_object[index].tx_header.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
-  g_fdcan_object[index].tx_header.MessageMarker = 0;
-  g_fdcan_object[index].callback = callback;
-  g_fdcan_object[index].fifo_active = 0;
-  g_fdcan_object[index].tx_dropped_count = 0;
-  g_fdcan_object[index].bus_off_count = 0;
+  struct BspFdcanBus *bus = &s_fdcan_buses[id];
 
-  FdcanFilterConfigAll(hfdcan);
-  FdcanGlobalFilterConfig(hfdcan);
+  // 支持幂等重初始化：若硬件已启动则先停机，确保 GlobalFilter 配置成功
+  if (hfdcan->State == HAL_FDCAN_STATE_BUSY)
+  {
+    (void)HAL_FDCAN_Stop(hfdcan);
+  }
 
-  uint32_t rx_notification = (g_fdcan_object[index].fifo_active == 1U)
-                                 ? FDCAN_IT_RX_FIFO1_NEW_MESSAGE
-                                 : FDCAN_IT_RX_FIFO0_NEW_MESSAGE;
-  (void)HAL_FDCAN_ActivateNotification(hfdcan, rx_notification, 0);
-  (void)HAL_FDCAN_ActivateNotification(hfdcan, FDCAN_IT_BUS_OFF, 0);
-  (void)HAL_FDCAN_Start(hfdcan);
+  FDCAN_FilterTypeDef filter = {0};
+  filter.IdType = FDCAN_STANDARD_ID;
+  filter.FilterIndex = 0U;
+  filter.FilterType = FDCAN_FILTER_MASK;
+  filter.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+  filter.FilterID1 = 0x000U;
+  filter.FilterID2 = 0x000U;
+
+  if (HAL_FDCAN_ConfigFilter(hfdcan, &filter) != HAL_OK)
+  {
+    return NULL;
+  }
+  if (HAL_FDCAN_ConfigGlobalFilter(hfdcan, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_REJECT,
+                                   FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE) != HAL_OK)
+  {
+    return NULL;
+  }
+
+  uint32_t saved = BspEnterCritical();
+  bus->hfdcan = hfdcan;
+  bus->tx_ok_count = 0U;
+  bus->tx_dropped_count = 0U;
+  bus->rx_frame_count = 0U;
+  bus->rx_lost_count = 0U;
+  bus->bus_off_count = 0U;
+  bus->error_passive_count = 0U;
+  bus->last_bus_off_ms = 0U;
+  bus->bus_off_active = false;
+  bus->initialized = true;
+  BspExitCritical(saved);
+
+  if (HAL_FDCAN_Start(hfdcan) != HAL_OK)
+  {
+    bus->initialized = false;
+    return NULL;
+  }
+
+  uint32_t notifications = FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST |
+                           FDCAN_IT_BUS_OFF | FDCAN_IT_ERROR_PASSIVE;
+  if (HAL_FDCAN_ActivateNotification(hfdcan, notifications, 0U) != HAL_OK)
+  {
+    (void)HAL_FDCAN_Stop(hfdcan);
+    bus->initialized = false;
+    return NULL;
+  }
+
+  return bus;
 }
 
-/**
- * @brief 发送FDCAN数据帧
- * @param hfdcan FDCAN句柄
- * @param tx_data 发送数据指针
- * @param tx_length 发送数据长度
- * @param std_id 标准ID
- * @return true表示成功推入硬件发送FIFO，false表示参数非法或FIFO已满
- */
-bool FdcanTransmit(FDCAN_HandleTypeDef *hfdcan, uint8_t *tx_data,
-                   uint32_t tx_length, uint32_t std_id)
+BspFdcanBus *BspFdcanGetBus(BspFdcanId id)
 {
-  uint32_t index = FdcanIndex(hfdcan);
-  if (index == 0xFFU || g_fdcan_object[index].hfdcan == NULL ||
-      (tx_data == NULL && tx_length > 0U))
+  if ((uint32_t)id >= (uint32_t)kBspFdcanCount)
+  {
+    return NULL;
+  }
+  return s_fdcan_buses[id].initialized ? &s_fdcan_buses[id] : NULL;
+}
+
+bool BspFdcanRegisterRx(BspFdcanBus *bus, uint32_t std_id, uint32_t id_mask, BspFdcanRxCallback cb,
+                        void *ctx)
+{
+  if (bus == NULL || !bus->initialized || cb == NULL || std_id > (uint32_t)kBspFdcanMaxStdId ||
+      id_mask > (uint32_t)kBspFdcanMaxStdId)
   {
     return false;
   }
 
-  if (tx_length > 8U)
+  uint32_t saved = BspEnterCritical();
+
+  // 幂等更新相同 (callback, ctx)
+  for (uint32_t i = 0U; i < (uint32_t)kBspFdcanMaxRxSlots; ++i)
   {
-    tx_length = 8U;
-  }
-  uint8_t tx_buffer[8] = {0};
-  if (tx_length > 0U)
-  {
-    memcpy(tx_buffer, tx_data, tx_length);
+    if (bus->rx_slots[i].active && bus->rx_slots[i].callback == cb && bus->rx_slots[i].ctx == ctx)
+    {
+      bus->rx_slots[i].std_id = std_id & id_mask;
+      bus->rx_slots[i].id_mask = id_mask;
+      BspExitCritical(saved);
+      return true;
+    }
   }
 
-  FDCAN_TxHeaderTypeDef tx_header = g_fdcan_object[index].tx_header;
+  for (uint32_t i = 0U; i < (uint32_t)kBspFdcanMaxRxSlots; ++i)
+  {
+    if (!bus->rx_slots[i].active)
+    {
+      bus->rx_slots[i].std_id = std_id & id_mask;
+      bus->rx_slots[i].id_mask = id_mask;
+      bus->rx_slots[i].callback = cb;
+      bus->rx_slots[i].ctx = ctx;
+      bus->rx_slots[i].active = true;
+      BspExitCritical(saved);
+      return true;
+    }
+  }
+
+  BspExitCritical(saved);
+  return false;
+}
+
+bool BspFdcanUnregisterRx(BspFdcanBus *bus, BspFdcanRxCallback cb, void *ctx)
+{
+  if (bus == NULL || cb == NULL)
+  {
+    return false;
+  }
+
+  uint32_t saved = BspEnterCritical();
+  for (uint32_t i = 0U; i < (uint32_t)kBspFdcanMaxRxSlots; ++i)
+  {
+    if (bus->rx_slots[i].active && bus->rx_slots[i].callback == cb && bus->rx_slots[i].ctx == ctx)
+    {
+      memset(&bus->rx_slots[i], 0, sizeof(bus->rx_slots[i]));
+      BspExitCritical(saved);
+      return true;
+    }
+  }
+  BspExitCritical(saved);
+  return false;
+}
+
+bool BspFdcanTransmit(BspFdcanBus *bus, uint32_t std_id, const uint8_t *data, uint8_t dlc)
+{
+  if (bus == NULL || !bus->initialized || bus->hfdcan == NULL ||
+      std_id > (uint32_t)kBspFdcanMaxStdId || dlc > (uint8_t)kBspFdcanMaxDlc ||
+      (dlc > 0U && data == NULL))
+  {
+    return false;
+  }
+
+  uint8_t payload[8] = {0};
+  if (dlc > 0U)
+  {
+    memcpy(payload, data, dlc);
+  }
+
+  FDCAN_TxHeaderTypeDef tx_header = {0};
   tx_header.Identifier = std_id;
-  tx_header.DataLength = FdcanLengthToDlc(tx_length);
+  tx_header.IdType = FDCAN_STANDARD_ID;
+  tx_header.TxFrameType = FDCAN_DATA_FRAME;
+  tx_header.DataLength = BspFdcanDlcToHal(dlc);
+  tx_header.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+  tx_header.BitRateSwitch = FDCAN_BRS_OFF;
+  tx_header.FDFormat = FDCAN_CLASSIC_CAN;
+  tx_header.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+  tx_header.MessageMarker = 0U;
 
-  // 短暂屏蔽全局中断，保护 FDCAN 硬件 Tx FIFO 索引分配及 Message RAM 写入的原子性
-  uint32_t primask = BspEnterCritical();
-  HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(
-      g_fdcan_object[index].hfdcan, &tx_header, tx_buffer);
-  BspExitCritical(primask);
-
-  // 捕获发送结果，若硬件 FIFO 满或出错则记录丢帧统计
-  if (status != HAL_OK)
+  uint32_t saved = BspEnterCritical();
+  if (bus->bus_off_active)
   {
-    g_fdcan_object[index].tx_dropped_count++;
+    bus->tx_dropped_count++;
+    BspExitCritical(saved);
     return false;
   }
 
+  HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(bus->hfdcan, &tx_header, payload);
+  if (status == HAL_OK)
+  {
+    bus->tx_ok_count++;
+    BspExitCritical(saved);
+    return true;
+  }
+
+  bus->tx_dropped_count++;
+  BspExitCritical(saved);
+  return false;
+}
+
+void BspFdcanServiceRecovery(BspFdcanBus *bus, uint32_t now_ms)
+{
+  if (bus == NULL || !bus->initialized || bus->hfdcan == NULL || !bus->bus_off_active)
+  {
+    return;
+  }
+
+  uint32_t elapsed = now_ms - bus->last_bus_off_ms;
+  if (elapsed < (uint32_t)kBspFdcanBusOffBackoffMs)
+  {
+    return;
+  }
+
+  uint32_t saved = BspEnterCritical();
+  if (bus->bus_off_active)
+  {
+    // 先清残留 TX 请求再退出 INIT，防止历史力矩帧在总线恢复瞬间发出
+    bus->hfdcan->Instance->TXBCR = 0xFFFFFFFFU;
+    CLEAR_BIT(bus->hfdcan->Instance->CCCR, FDCAN_CCCR_INIT);
+    bus->bus_off_active = false;
+  }
+  BspExitCritical(saved);
+}
+
+void BspFdcanServiceAll(uint32_t now_ms)
+{
+  for (uint32_t i = 0U; i < (uint32_t)kBspFdcanCount; ++i)
+  {
+    if (s_fdcan_buses[i].initialized)
+    {
+      BspFdcanServiceRecovery(&s_fdcan_buses[i], now_ms);
+    }
+  }
+}
+
+bool BspFdcanGetStats(const BspFdcanBus *bus, BspFdcanStats *out)
+{
+  if (bus == NULL || !bus->initialized || out == NULL)
+  {
+    return false;
+  }
+
+  uint32_t saved = BspEnterCritical();
+  out->tx_ok_count = bus->tx_ok_count;
+  out->tx_dropped_count = bus->tx_dropped_count;
+  out->rx_frame_count = bus->rx_frame_count;
+  out->rx_lost_count = bus->rx_lost_count;
+  out->bus_off_count = bus->bus_off_count;
+  out->error_passive_count = bus->error_passive_count;
+  out->bus_off_active = bus->bus_off_active;
+  BspExitCritical(saved);
   return true;
 }
 
-/**
- * @brief HAL库 FDCAN FIFO0接收回调函数
- * @param hfdcan FDCAN句柄
- * @param RxFifo0ITs FIFO0中断标志
- */
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {
+  struct BspFdcanBus *bus = BspFdcanFindByHandle(hfdcan);
+  if (bus == NULL)
+  {
+    return;
+  }
+
+  if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U)
+  {
+    bus->rx_lost_count++;
+  }
+
   if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) == 0U)
   {
     return;
   }
 
-  uint32_t index = FdcanIndex(hfdcan);
-  if (index == 0xFFU)
-  {
-    return;
-  }
+  FDCAN_RxHeaderTypeDef rx_header = {0};
+  uint8_t rx_buf[8];
 
-  while (HAL_FDCAN_GetRxMessage(g_fdcan_object[index].hfdcan, FDCAN_RX_FIFO0,
-                                &g_fdcan_object[index].rx_header,
-                                g_fdcan_object[index].rx_buffer) == HAL_OK)
+  while (HAL_FDCAN_GetRxFifoFillLevel(hfdcan, FDCAN_RX_FIFO0) > 0U)
   {
-    if (g_fdcan_object[index].callback != NULL)
+    memset(rx_buf, 0, sizeof(rx_buf));
+    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &rx_header, rx_buf) != HAL_OK)
     {
-      g_fdcan_object[index].callback(g_fdcan_object[index].rx_header.Identifier,
-                                     g_fdcan_object[index].rx_buffer);
+      break;
+    }
+    bus->rx_frame_count++;
+
+    if (rx_header.IdType != FDCAN_STANDARD_ID)
+    {
+      continue;
+    }
+
+    uint8_t dlc = BspFdcanHalToDlc(rx_header.DataLength);
+    if (dlc < 8U)
+    {
+      memset(&rx_buf[dlc], 0, (size_t)(8U - dlc));
+    }
+
+    uint32_t std_id = rx_header.Identifier;
+    for (uint32_t i = 0U; i < (uint32_t)kBspFdcanMaxRxSlots; ++i)
+    {
+      if (bus->rx_slots[i].active && (std_id & bus->rx_slots[i].id_mask) == bus->rx_slots[i].std_id)
+      {
+        bus->rx_slots[i].callback(std_id, rx_buf, dlc, bus->rx_slots[i].ctx);
+      }
     }
   }
 }
 
-/**
- * @brief HAL库 FDCAN FIFO1接收回调函数
- * @param hfdcan FDCAN句柄
- * @param RxFifo1ITs FIFO1中断标志
- */
-void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo1ITs)
+void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorStatusITs)
 {
-  if ((RxFifo1ITs & FDCAN_IT_RX_FIFO1_NEW_MESSAGE) == 0U)
+  struct BspFdcanBus *bus = BspFdcanFindByHandle(hfdcan);
+  if (bus == NULL)
   {
     return;
   }
 
-  uint32_t index = FdcanIndex(hfdcan);
-  if (index == 0xFFU)
+  if ((ErrorStatusITs & FDCAN_IT_ERROR_PASSIVE) != 0U)
   {
-    return;
+    bus->error_passive_count++;
   }
 
-  while (HAL_FDCAN_GetRxMessage(g_fdcan_object[index].hfdcan, FDCAN_RX_FIFO1,
-                                &g_fdcan_object[index].rx_header,
-                                g_fdcan_object[index].rx_buffer) == HAL_OK)
-  {
-    if (g_fdcan_object[index].callback != NULL)
-    {
-      g_fdcan_object[index].callback(g_fdcan_object[index].rx_header.Identifier,
-                                     g_fdcan_object[index].rx_buffer);
-    }
-  }
-}
-
-/**
- * @brief HAL库 FDCAN错误状态回调函数
- * @param hfdcan FDCAN句柄
- * @param ErrorStatusITs 错误状态中断标志
- */
-void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan,
-                                   uint32_t ErrorStatusITs)
-{
   if ((ErrorStatusITs & FDCAN_IT_BUS_OFF) != 0U)
   {
-    FDCAN_ProtocolStatusTypeDef psr = {0};
-    if (HAL_FDCAN_GetProtocolStatus(hfdcan, &psr) == HAL_OK && psr.BusOff != 0U)
-    {
-      uint32_t index = FdcanIndex(hfdcan);
-      if (index != 0xFFU)
-      {
-        g_fdcan_object[index].bus_off_count++;
-      }
-      // 仅在真正进入 Bus-Off 时非阻塞清除 CCCR.INIT，避免退出沿误调用 HAL_FDCAN_Stop 锁死总线
-      CLEAR_BIT(hfdcan->Instance->CCCR, FDCAN_CCCR_INIT);
-    }
+    // 立即取消全部排队中的陈旧力矩帧，将恢复动作延后至任务上下文限频执行
+    hfdcan->Instance->TXBCR = 0xFFFFFFFFU;
+    bus->bus_off_count++;
+    bus->bus_off_active = true;
+    bus->last_bus_off_ms = BspGetTickMs();
   }
 }

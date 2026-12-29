@@ -1,75 +1,82 @@
+/**
+ * @file alg_ladrc.h
+ * @brief 1 阶 / 2 阶 ZOH 离散线性自抗扰控制器（纯 SI 单位、双语义前馈与环绕角模式）
+ */
+
 #ifndef ALG_LADRC_H
 #define ALG_LADRC_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
-// LADRC 阶次枚举（1阶用于速度环，2阶用于位置环）
-typedef enum
+#ifdef __cplusplus
+extern "C"
 {
-  kLadrcOrder1st = 1, // 1阶被控对象：2阶线性扩张状态观测器 (LESO)
-  kLadrcOrder2nd = 2, // 2阶被控对象：3阶线性扩张状态观测器 (LESO)
-} LadrcOrder;
+#endif
 
-// LADRC 控制器配置结构体
-typedef struct
-{
-  LadrcOrder order;    // 控制器阶次（1阶或2阶）
-  float omega_0;       // 观测器带宽（rad/s，> 0）
-  float omega_c;       // 控制器带宽（rad/s，> 0）
-  float b0;            // 控制增益估计值（> 0）
-  float sampling_time; // 离散步长 h（s，> 0）
-  float output_max;    // 输出对称限幅幅值（> 0）
-} LadrcConfig;
+  typedef enum
+  {
+    kLadrcOrder1st = 1U, // 1 阶（速度环）：2 维 LESO [z1=y, z2=f]
+    kLadrcOrder2nd = 2U, // 2 阶（位置环）：3 维 LESO [z1=y, z2=dy/dt, z3=f]
+  } LadrcOrder;
 
-// LADRC 控制器对象结构体（ZOH 离散实现，纯 C11、调用方分配）
-typedef struct
-{
-  bool is_enabled;     // 使能标志
-  bool has_sample;     // 是否已完成首帧无扰初始化
-  LadrcOrder order;    // 控制器阶次
-  float omega_0;       // 观测器带宽（rad/s）
-  float omega_c;       // 控制器带宽（rad/s）
-  float b0;            // 控制增益估计值
-  float inv_b0;        // 1 / b0
-  float sampling_time; // 离散步长 h（s）
-  float output_max;    // 输出对称限幅幅值
+  typedef struct
+  {
+    LadrcOrder order;
+    float omega_0;           // 观测器带宽（rad/s，> 0）
+    float omega_c;           // 控制器带宽（rad/s，> 0）
+    float b0;                // 标称控制增益估计（> 0）
+    float dt;                // 离散采样周期（s，> 0）
+    float output_max;        // 输出对称限幅（> 0）
+    bool angle_wrap_enabled; // 连续环绕角模式（2 阶位置环 [-π, π) 折叠）
+  } LadrcConfig;
 
-  // ZOH 离散 LESO 增益与 LSEF 反馈增益
-  float l1;
-  float l2;
-  float l3;
-  float kp;
-  float kd;
+  typedef struct
+  {
+    LadrcOrder order;
+    float omega_0;
+    float omega_c;
+    float b0;
+    float inv_b0;
+    float dt;
+    float output_max;
+    bool angle_wrap_enabled;
 
-  // 扩张状态观测器状态与内部缓存
-  float z1;        // 估计输出 y_hat
-  float z2;        // 1阶时为总扰动 f_hat；2阶时为导数 y_dot_hat
-  float z3;        // 2阶时为总扰动 f_hat；1阶时为 0
-  float u_prev;       // 上一拍实际执行控制量（不含扰动抵消前馈，保留参考加速度前馈）
-  float ff_dist_prev; // 上一拍扰动抵消前馈（重力/摩擦等）
-  float reference;    // 最近一次参考输入
-  float feedback;     // 最近一次测量反馈
-  float output;       // 最近一次最终控制输出
-} LadrcObject;
+    // ZOH 离散增益
+    float l1;
+    float l2;
+    float l3;
+    float kp;
+    float kd;
 
-void LadrcConfigInit(LadrcConfig *config, LadrcOrder order, float omega_0,
-                     float omega_c, float b0, float sampling_time,
-                     float output_max);
-bool LadrcInit(LadrcObject *ladrc, const LadrcConfig *config);
-void LadrcReset(LadrcObject *ladrc);
-bool LadrcSetBandwidth(LadrcObject *ladrc, float omega_0, float omega_c);
-bool LadrcSetB0(LadrcObject *ladrc, float b0);
-bool LadrcSetSamplingTime(LadrcObject *ladrc, float sampling_time);
-bool LadrcSetPeriodMs(LadrcObject *ladrc, uint32_t period_ms);
-void LadrcPeriodCallback(void *context, uint32_t period_ms);
-float LadrcCalculate(LadrcObject *ladrc, float reference, float feedback);
-float LadrcCalculateWithFeedforward(LadrcObject *ladrc, float reference,
-                                    float ref_velocity, float ff_output,
-                                    float feedback);
-float LadrcCalculateFull(LadrcObject *ladrc, float reference, float ref_dot,
-                         float ref_ddot, float ff_disturbance, float feedback);
-void LadrcTrackOutput(LadrcObject *ladrc, float executed_output);
-void LadrcTrackTotalOutput(LadrcObject *ladrc, float executed_total_output);
+    // LESO 状态与输出跟踪
+    float z1;
+    float z2;
+    float z3;
+    float u_prev;
+    float last_dist_ff;
+    float output;
+    bool is_saturated;
+    bool is_first_run;
+    bool initialized;
+  } LadrcObject;
+
+  void LadrcConfigInit(LadrcConfig *cfg, LadrcOrder order, float dt_s);
+  bool LadrcInit(LadrcObject *ladrc, const LadrcConfig *cfg);
+  void LadrcReset(LadrcObject *ladrc);
+  bool LadrcSetBandwidths(LadrcObject *ladrc, float omega_0, float omega_c);
+  bool LadrcSetB0(LadrcObject *ladrc, float b0);
+  bool LadrcSetDt(LadrcObject *ladrc, float dt_s);
+  void LadrcSetAngleWrap(LadrcObject *ladrc, bool enabled);
+  void LadrcTrackOutput(LadrcObject *ladrc, float actual_ladrc_u);
+  void LadrcTrackTotalOutput(LadrcObject *ladrc, float actual_total_output);
+
+  float LadrcCalculate(LadrcObject *ladrc, float ref, float feedback);
+  float LadrcCalculateFull(LadrcObject *ladrc, float ref, float feedback, float ref_accel_ff,
+                           float dist_ff);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // ALG_LADRC_H

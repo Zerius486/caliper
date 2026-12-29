@@ -1,8 +1,6 @@
 /**
  * @file app_config.h
- * @brief 机器人配置定义
- * @attention
- * 本文件与 app_robot.c、app_protocol.h/.c 平级，按机器人需求定义配置项。
+ * @brief 机器人系统配置定义（对齐 DM-MC02 硬件端口与五任务调度拓扑）
  */
 
 #ifndef APP_CONFIG_H
@@ -13,102 +11,116 @@
 
 #include "alg_kinetics.h"
 #include "alg_power.h"
-#include "stm32h7xx_hal.h"
+#include "bsp_fdcan.h"
+#include "bsp_uart.h"
 
-// 板卡角色枚举
-typedef enum
+#ifdef __cplusplus
+extern "C"
 {
-  kAppBoardSingle = 0, // 单板控制
-  kAppBoardGimbal,     // 双板云台端
-  kAppBoardChassis,    // 双板底盘端
-} AppBoardRole;
+#endif
 
-// 控制来源枚举
-typedef enum
-{
-  kAppControlRemote = 0, // 遥控器
-  kAppControlHost,       // 上位机
-  kAppControlVision,     // 视觉
-  kAppControlBoardLink,  // 板间通信
-} AppControlSource;
+  typedef enum
+  {
+    kAppBoardSingle = 0U,
+    kAppBoardGimbal = 1U,
+    kAppBoardChassis = 2U,
+  } AppBoardRole;
 
-// 机器人角色和默认控制来源配置结构体
-typedef struct
-{
-  AppBoardRole board_role;         // 本板角色
-  AppControlSource chassis_source; // 底盘默认控制来源
-  AppControlSource gimbal_source;  // 云台默认控制来源
-  AppControlSource shoot_source;   // 发射默认控制来源
-} AppRobotConfig;
+  typedef enum
+  {
+    kAppControlRemote = 0U,
+    kAppControlHost = 1U,
+    kAppControlVision = 2U,
+    kAppControlBoardLink = 3U,
+  } AppControlSource;
 
-// 任务周期配置结构体
-typedef struct
-{
-  uint32_t manager_period_ms; // 管理任务周期（ms）
-  uint32_t gimbal_period_ms;  // 云台任务周期（ms）
-  uint32_t chassis_period_ms; // 底盘任务周期（ms）
-  uint32_t shoot_period_ms;   // 发射任务周期（ms）
-} AppTaskConfig;
+  typedef struct
+  {
+    AppBoardRole board_role;
+    AppControlSource chassis_source;
+    AppControlSource gimbal_source;
+    AppControlSource shoot_source;
+  } AppRobotConfig;
 
-// 通信外设配置结构体
-typedef struct
-{
-  UART_HandleTypeDef *remote_huart;       // 遥控器串口
-  UART_HandleTypeDef *host_huart;         // 上位机串口
-  UART_HandleTypeDef *vision_huart;       // 视觉串口
-  UART_HandleTypeDef *referee_rx_huart;   // 裁判系统接收串口
-  UART_HandleTypeDef *referee_tx_huart;   // 裁判系统发送串口
-  FDCAN_HandleTypeDef *board_link_hfdcan; // 板间通信CAN
-} AppCommunicationConfig;
+  typedef struct
+  {
+    uint32_t supervisor_period_ms; // 安全监督任务周期（默认 5 ms）
+    uint32_t gimbal_period_ms;     // 云台控制周期（默认 1 ms）
+    uint32_t chassis_period_ms;    // 底盘控制周期（默认 1 ms）
+    uint32_t shoot_period_ms;      // 发射控制周期（默认 1 ms）
+    uint32_t comm_max_wait_ms;     // 通信任务最大唤醒等待周期（默认 10 ms）
+    uint32_t iwdg_timeout_ms;      // 硬件看门狗超时阈值（默认 500 ms）
+    uint32_t heartbeat_timeout_ms; // 活跃控制任务心跳停滞门限（默认 100 ms）
+  } AppTaskConfig;
 
-// 电机映射和标定配置结构体
-typedef struct
-{
-  FDCAN_HandleTypeDef *hfdcan; // 电机CAN
-  uint32_t tx_id;              // 指令CAN ID，组帧电机填写组ID
-  uint32_t rx_id;              // 反馈CAN ID
-  float reduction_ratio;       // 电机转速与输出轴转速之比
-  float zero_angle;              // 输出轴零位对应的电机角度（rad）
-  float direction;               // 电机正向与机构正向的关系，取1或-1
-  PowerSupplyDomain power_supply; // 电机实际归属的 24V 供电域（解耦机构与电源口）
-} AppMotorConfig;
+  typedef struct
+  {
+    bool enable_remote;
+    BspUartId remote_uart_id;
 
-// 底盘机械配置结构体
-typedef struct
-{
-  ChassisType type;     // 底盘类型
-  ChassisParams params; // 底盘半轮距（m）
-  float wheel_radius;   // 驱动轮半径（m）
-  float max_speed;      // 底盘平移速度上限（m/s）
-  float max_omega;      // 底盘旋转角速度上限（rad/s）
-  bool has_supercap;    // 是否配置超级电容模块（false 为纯裁判缓冲能量模式）
-} AppChassisConfig;
+    bool enable_referee;
+    BspUartId referee_uart_id;
 
-// 云台配置结构体，角度相对机构零位
-typedef struct
-{
-  float yaw_min;   // yaw最小角度（rad）
-  float yaw_max;   // yaw最大角度（rad）
-  float pitch_min; // pitch最小角度（rad）
-  float pitch_max; // pitch最大角度（rad）
-} AppGimbalConfig;
+    bool enable_seria;
+    BspUartId seria_uart_id;
 
-// 发射机构配置结构体
-typedef struct
-{
-  float friction_omega; // 摩擦轮目标角速度（rad/s）
-  float feed_angle;     // 拨弹盘单发转角（rad）
-  float max_frequency;  // 最大发射频率（Hz）
-} AppShootConfig;
+    bool enable_vision;
+    BspUartId vision_uart_id;
 
-extern const AppRobotConfig g_app_robot_config;
-extern const AppTaskConfig g_app_task_config;
-extern const AppCommunicationConfig g_app_communication_config;
+    bool enable_board_link;
+    BspFdcanId board_link_can_id;
+  } AppCommunicationConfig;
 
-extern const AppChassisConfig g_app_chassis_config;
-extern const AppGimbalConfig g_app_gimbal_config;
-extern const AppShootConfig g_app_shoot_config;
+  typedef struct
+  {
+    BspFdcanId bus_id;
+    uint32_t tx_id;
+    uint32_t rx_id;
+    float reduction_ratio;
+    float zero_angle;
+    int8_t direction;
+    PowerSupplyDomain power_supply;
+  } AppMotorConfig;
 
-void AppConfigInit(void);
+  typedef struct
+  {
+    ChassisType type;
+    ChassisParams params;
+    float wheel_radius;
+    float max_speed;
+    float max_omega;
+    bool has_supercap;
+  } AppChassisConfig;
+
+  typedef struct
+  {
+    float yaw_min;
+    float yaw_max;
+    float pitch_min;
+    float pitch_max;
+  } AppGimbalConfig;
+
+  typedef struct
+  {
+    float friction_omega;
+    float feed_angle;
+    float max_frequency;
+  } AppShootConfig;
+
+  extern const AppRobotConfig g_app_robot_config;
+  extern const AppTaskConfig g_app_task_config;
+  extern const AppCommunicationConfig g_app_communication_config;
+  extern const AppChassisConfig g_app_chassis_config;
+  extern const AppGimbalConfig g_app_gimbal_config;
+  extern const AppShootConfig g_app_shoot_config;
+
+  /**
+ * @brief 初始化基础通信总线与默认协议栈（在启动 FreeRTOS 调度器前调用一次）
+ */
+  void AppConfigInit(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // APP_CONFIG_H

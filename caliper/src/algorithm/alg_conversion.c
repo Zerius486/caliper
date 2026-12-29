@@ -1,96 +1,48 @@
 #include "alg_conversion.h"
 
-#include "math.h"
-#include "stdint.h"
-static const float kTwoPiF = 2.0f * (float)M_PI;
-static const float kRpmToRadS = (float)M_PI / 30.0f;
-static const float kRadSToRpm = 30.0f / (float)M_PI;
-static const float kRadToDeg = 180.0f / (float)M_PI;
-static const float kDegToRad = (float)M_PI / 180.0f;
+static const float kRpmToRadS = ALG_PI_F / 30.0f;
+static const float kRadSToRpm = 30.0f / ALG_PI_F;
+static const float kRadToDeg = 180.0f / ALG_PI_F;
+static const float kDegToRad = ALG_PI_F / 180.0f;
+static const float kEncoder13Max = 8192.0f;
 
-/**
- * @brief 将转速从转每分钟转换为弧度每秒
- * @param rpm 转速（r/min）
- * @return 角速度（rad/s）
- */
 float RpmToRadS(float rpm)
 {
-  return rpm * kRpmToRadS;
+  return isfinite(rpm) ? (rpm * kRpmToRadS) : 0.0f;
 }
-/**
- * @brief 将角速度从弧度每秒转换为转每分钟
- * @param rad_s 角速度（rad/s）
- * @return 转速（r/min）
- */
+
 float RadSToRpm(float rad_s)
 {
-  return rad_s * kRadSToRpm;
+  return isfinite(rad_s) ? (rad_s * kRadSToRpm) : 0.0f;
 }
-/**
- * @brief 将编码器值转换为弧度
- * @param encoder_value 编码器原始值
- * @return 角度（rad）
- */
-float EncoderToRadian(uint16_t encoder_value)
+
+float RadianToDegree(float rad)
 {
-  return (float)(encoder_value & 0x1FFFU) * (kTwoPiF / 8192.0f);
+  return isfinite(rad) ? (rad * kRadToDeg) : 0.0f;
 }
-/**
- * @brief 将弧度转换为编码器值
- * @param radian 角度（rad）
- * @return 编码器值
- */
-uint16_t RadianToEncoder(float radian)
+
+float DegreeToRadian(float deg)
 {
-  if (!isfinite(radian))
+  return isfinite(deg) ? (deg * kDegToRad) : 0.0f;
+}
+
+float EncoderToRadian(uint16_t encoder)
+{
+  return ((float)(encoder & 0x1FFFU) * ALG_TWO_PI_F) / kEncoder13Max;
+}
+
+float EncoderToDegree(uint16_t encoder)
+{
+  return ((float)(encoder & 0x1FFFU) * 360.0f) / kEncoder13Max;
+}
+
+float EncoderBitsToRadian(uint32_t raw, uint8_t bits)
+{
+  if (bits == 0U || bits > 24U)
   {
-    return 0U;
+    return 0.0f;
   }
-  float wrapped = MathWrap2Pi(radian);
-  return (uint16_t)(wrapped * (8192.0f / kTwoPiF)) & 0x1FFFU;
-}
-/**
- * @brief 将弧度转换为角度
- * @param radian 角度（rad）
- * @return 角度（°）
- */
-float RadianToDegree(float radian)
-{
-  return radian * kRadToDeg;
-}
-/**
- * @brief 将角度转换为弧度
- * @param degree 角度（°）
- * @return 角度（rad）
- */
-float DegreeToRadian(float degree)
-{
-  return degree * kDegToRad;
-}
-/**
- * @brief 将编码器值转换为角度
- * @param encoder_value 编码器原始值
- * @return 角度（°）
- */
-float EncoderToDegree(uint16_t encoder_value)
-{
-  return (float)(encoder_value & 0x1FFFU) * (360.0f / 8192.0f);
-}
-/**
- * @brief 将角度转换为编码器值
- * @param degree 角度（°）
- * @return 编码器值
- */
-uint16_t DegreeToEncoder(float degree)
-{
-  if (!isfinite(degree))
-  {
-    return 0U;
-  }
-  float wrapped = fmodf(degree, 360.0f);
-  if (wrapped < 0.0f)
-  {
-    wrapped += 360.0f;
-  }
-  return (uint16_t)(wrapped * (8192.0f / 360.0f)) & 0x1FFFU;
+  uint32_t counts = 1UL << bits;
+  uint32_t masked = raw & (counts - 1UL);
+  return ((float)masked * ALG_TWO_PI_F) / (float)counts;
 }

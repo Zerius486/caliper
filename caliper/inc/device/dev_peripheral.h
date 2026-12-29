@@ -1,9 +1,6 @@
 /**
  * @file dev_peripheral.h
- * @brief 统一外设生命周期状态机与安全看门狗守护抽象
- * @note 严格依据 docs/peripheral_state_machine.drawio 设计图实现。
- *       涵盖外设未挂载、自检握手、零偏标定、安全待命、闭环使能、
- *       通信离线超时急停保护、防暴冲多圈角重同步以及硬件故障自愈链。
+ * @brief 紧缩统一外设生命周期状态机（PeripheralGuard）与全局急停联锁（PeripheralManager）
  */
 
 #ifndef DEV_PERIPHERAL_H
@@ -14,307 +11,198 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
-extern "C" {
+extern "C"
+{
 #endif
 
-// 外设类型枚举
-typedef enum {
-  kPeripheralTypeMotorDji = 0, // 大疆 CAN 电机 (M3508 / M2006 / GM6020)
-  kPeripheralTypeMotorDm = 1,  // 达妙 CAN 电机 (J4310 / J4340 / J6248P / J8009P / J10010L)
-  kPeripheralTypeMotorLk = 2,  // 瓴控 CAN 电机
-  kPeripheralTypeImu = 3,      // 惯导传感器 (BMI088 等)
-  kPeripheralTypeRemote = 4,   // 遥控器 (DJI DT7 等)
-  kPeripheralTypeReferee = 5,  // 裁判系统通信
-  kPeripheralTypeVision = 6,   // 视觉 / 上位机通信
-  kPeripheralTypeCustom = 7,   // 自定义外设
-} PeripheralType;
+  typedef enum
+  {
+    kPeripheralTypeMotorDji = 0U,
+    kPeripheralTypeMotorDm = 1U,
+    kPeripheralTypeMotorLk = 2U,
+    kPeripheralTypeImu = 3U,
+    kPeripheralTypeRemote = 4U,
+    kPeripheralTypeReferee = 5U,
+    kPeripheralTypeVision = 6U,
+    kPeripheralTypeCustom = 7U,
+  } PeripheralType;
 
-// 外设统一生命周期状态枚举（严格对齐设计图 7 大核心状态）
-typedef enum {
-  kPeripheralStateUninit = 0,      // 状态 1：未挂载 / 上电初始态 (Unmounted / Uninitialized)
-  kPeripheralStateProbing = 1,     // 状态 2：通信握手与自检态 (Probing & Self-Test)
-  kPeripheralStateCalibrating = 2, // 状态 3：零偏标定与机械零点对齐态 (Calibrating & Zeroing)
-  kPeripheralStateDisabled = 3,    // 状态 4：安全失能待命态 (Disabled / Standby, is_enabled = false)
-  kPeripheralStateEnabled = 4,     // 状态 5：闭环使能运行态 (Enabled / Closed-Loop Active, is_enabled = true)
-  kPeripheralStateOffline = 5,     // 异常态 A：通信超时失联保护态 (Offline / Timeout)
-  kPeripheralStateFault = 6,       // 异常态 B：硬件/驱动故障锁死态 (Fault Locked)
-} PeripheralState;
+  typedef enum
+  {
+    kPeripheralStateUninit = 0U,
+    kPeripheralStateProbing = 1U,
+    kPeripheralStateCalibrating = 2U,
+    kPeripheralStateDisabled = 3U,
+    kPeripheralStateEnabled = 4U,
+    kPeripheralStateOffline = 5U,
+    kPeripheralStateFault = 6U,
+  } PeripheralState;
 
-// 默认超时阈值定义（单位：毫秒 ms）
-enum {
-  kPeripheralDefaultTimeoutMotorMs = 50,         // 电机反馈接收超时（默认 50ms）
-  kPeripheralDefaultTimeoutRemoteMs = 100,       // 遥控器 DBUS 接收超时（默认 100ms）
-  kPeripheralDefaultTimeoutRefereeMs = 500,      // 裁判系统接收超时（默认 500ms）
-  kPeripheralDefaultTimeoutImuMs = 20,           // 惯导通信超时（默认 20ms）
-  kPeripheralDefaultTimeoutVisionMs = 200,       // 视觉通信超时（默认 200ms）
-  kPeripheralDefaultReconnectIntervalMs = 100,   // 低频重连探测周期（100ms，即 10Hz）
-  kPeripheralMaxRegisteredCount = 32,            // 管理器支持的最大外设登记数量
-};
-
-/**
- * @brief 外设专属操作回调集 (Hooks)
- * @note 各设备根据自身硬件特性实现，无需关心的回调可设为 NULL。
- */
-typedef struct {
-  /**
-   * @brief 使能回调（例如达妙电机发送 0xFC 帧进入使能）
-   * @param device_ptr 所属具体设备的指针
-   * @return true 使能指令成功下发并确认; false 使能失败
-   */
-  bool (*on_enable)(void *device_ptr);
+  enum
+  {
+    kPeripheralDefaultTimeoutMotorMs = 50U,
+    kPeripheralDefaultTimeoutRemoteMs = 100U,
+    kPeripheralDefaultTimeoutRefereeMs = 500U,
+    kPeripheralDefaultTimeoutImuMs = 20U,
+    kPeripheralDefaultTimeoutVisionMs = 200U,
+    kPeripheralDefaultReconnectIntervalMs = 100U,
+    kPeripheralMaxRegisteredCount = 32U,
+    kPeripheralFlagHasRx = (1U << 0),
+    kPeripheralFlagHasProbe = (1U << 1),
+  };
 
   /**
-   * @brief 失能回调（例如达妙电机发送 0xFD 帧，大疆电机目标电流置 0）
-   * @param device_ptr 所属具体设备的指针
-   */
-  void (*on_disable)(void *device_ptr);
+ * @brief 外设静态操作虚表（常驻 Flash，PeripheralGuard 仅存 4 B 指针）
+ * @note on_disable / on_offline / on_resync 在临界区内原子执行（仅修改状态标志/归零目标，严禁阻塞或发帧）；
+ *       on_reconnect_probe 在临界区外调用，可用于低频总线唤醒。
+ */
+  typedef struct
+  {
+    void (*on_disable)(void *device_ptr);
+    void (*on_offline)(void *device_ptr);
+    void (*on_resync)(void *device_ptr);
+    void (*on_reconnect_probe)(void *device_ptr);
+  } PeripheralOps;
 
   /**
-   * @brief 离线保护回调（通信超时触发，执行强制急停、输出归零、清空 PID 积分）
-   * @param device_ptr 所属具体设备的指针
-   */
-  void (*on_offline)(void *device_ptr);
+ * @brief 紧缩外设守护对象（ARM32 约 44 B）
+ */
+  typedef struct
+  {
+    const char *name;
+    const PeripheralOps *ops;
+    void *device_ptr;
+    volatile uint32_t error_code;
+    uint32_t last_rx_tick;
+    uint32_t timeout_ms;
+    uint32_t reconnect_interval_ms;
+    uint32_t last_probe_tick;
+    volatile uint8_t state; // PeripheralState
+    uint8_t type;           // PeripheralType
+    volatile uint8_t flags;
+    uint8_t reserved;
+  } PeripheralGuard;
 
   /**
-   * @brief 防暴冲重同步回调（离线重连探测成功、首帧恢复时执行，例如重新对齐单圈/多圈展开基准角）
-   * @param device_ptr 所属具体设备的指针
-   */
-  void (*on_resync)(void *device_ptr);
+ * @brief 初始化外设守护对象（ops 须指向静态生命周期常量表或 NULL）
+ */
+  void PeripheralGuardInit(PeripheralGuard *guard, const char *name, PeripheralType type,
+                           uint32_t timeout_ms, void *device_ptr, const PeripheralOps *ops);
 
   /**
-   * @brief 硬件故障清除回调（例如达妙电机发送 0xFB 清错帧）
-   * @param device_ptr 所属具体设备的指针
-   * @return true 错误清除成功; false 清除失败
-   */
-  bool (*on_clear_fault)(void *device_ptr);
+ * @brief 收到合法反馈帧时喂狗；Offline 态自动执行 on_resync 并流转至 Disabled
+ */
+  void PeripheralGuardFeed(PeripheralGuard *guard, uint32_t now_tick);
 
   /**
-   * @brief 低频重连探测回调（处于 Offline 状态时按 5~10Hz 定期调用，发送失能/查询帧尝试唤醒）
-   * @param device_ptr 所属具体设备的指针
-   */
-  void (*on_reconnect_probe)(void *device_ptr);
-} PeripheralOps;
-
-/**
- * @brief 统一外设生命周期守护对象 (PeripheralGuard)
+ * @brief 周期轮询超时判定与低频重连探测脉冲
  */
-typedef struct {
-  const char *name;               // 外设名称字符串（用于日志和调试识别）
-  PeripheralType type;            // 外设类型
-  PeripheralState state;          // 当前生命周期状态
-  PeripheralState last_state;     // 上一周期状态（用于捕获跃迁边缘）
-  uint32_t error_code;            // 硬件/驱动层错误码（0 表示无错误）
+  void PeripheralGuardUpdate(PeripheralGuard *guard, uint32_t now_tick);
 
-  uint32_t last_rx_tick;          // 最近一次收到合法报文的时间戳 (ms)
-  uint32_t state_enter_tick;      // 进入当前状态的时间戳 (ms)
-  uint32_t timeout_ms;            // 离线超时判定阈值 (ms)
-  uint32_t reconnect_interval_ms; // 离线探测发送间隔 (ms)
-  uint32_t last_probe_tick;       // 上次下发重连探测帧的时间戳 (ms)
-
-  uint16_t rx_fps_counter;        // 实时帧率滑动计数器
-  uint16_t rx_fps;                // 当前实时接收帧率 (Hz)
-  uint32_t last_fps_tick;         // 上次帧率结算时间戳 (ms)
-
-  bool has_rx_frame;              // 是否已接收到至少一帧合法报文
-  bool has_state_enter_tick;      // 是否已记录进入当前状态的时间戳
-  bool has_probe_tick;            // 是否已记录上次探测时间戳
-  bool has_fps_tick;              // 是否已记录帧率统计起始时间戳
-
-  void *device_ptr;               // 指向宿主具体设备对象的指针
-  PeripheralOps ops;              // 外设操作钩子
-} PeripheralGuard;
-
-/**
- * @brief 初始化外设守护状态机
- * @param guard 守护对象指针
- * @param name 外设名称标识（如 "dm_yaw", "dji_wheel_fl", "bmi088"）
- * @param type 外设类别
- * @param timeout_ms 离线超时判定阈值（单位 ms，传 0 则使用该类型的默认值）
- * @param device_ptr 指向宿主设备实例的指针（将作为参数传递给 ops 回调）
- * @param ops 设备操作回调集（传 NULL 表示无额外动作）
+  /**
+ * @brief 通知自检通过进入标定态（Probing -> Calibrating）
  */
-void PeripheralGuardInit(PeripheralGuard *guard, const char *name,
-                        PeripheralType type, uint32_t timeout_ms,
-                        void *device_ptr, const PeripheralOps *ops);
+  void PeripheralGuardNotifyProbingPassed(PeripheralGuard *guard);
 
-/**
- * @brief 接收报文喂狗通知
- * @note 必须在总线 RX 回调或数据解码成功处调用，刷新通信活跃时间戳。
- *       若当前处于 Offline 离线态，该调用将自动触发防暴冲重同步 (on_resync) 并流转至待命态。
- * @param guard 守护对象指针
- * @param now_tick 当前时间戳（ms，通常传 osKernelGetTickCount() 或 HAL_GetTick()）
+  /**
+ * @brief 通知标定完成进入安全待命态（Probing/Calibrating -> Disabled）
  */
-void PeripheralGuardFeed(PeripheralGuard *guard, uint32_t now_tick);
+  void PeripheralGuardNotifyCalibrated(PeripheralGuard *guard);
 
-/**
- * @brief 周期性状态轮询与看门狗判定
- * @note 建议在周期任务（如 100Hz 的 ManagerTaskLoop 或 1kHz 控制循环）中调用。
- *       负责超时离线判定、低频重连探测脉冲触发及实时通信帧率计算。
- * @param guard 守护对象指针
- * @param now_tick 当前时间戳 (ms)
+  /**
+ * @brief 同步请求进入使能态（仅当处于 Disabled、无错误且未全局急停锁存时成功）
  */
-void PeripheralGuardUpdate(PeripheralGuard *guard, uint32_t now_tick);
+  bool PeripheralGuardEnable(PeripheralGuard *guard);
 
-/**
- * @brief 通知自检/握手成功，进入零偏标定态
- * @param guard 守护对象指针
+  /**
+ * @brief 由设备反馈确认进入使能态（适用于达妙等需总线回帧确认 ERR==0x01 的外设）
  */
-void PeripheralGuardNotifyProbingPassed(PeripheralGuard *guard);
+  bool PeripheralGuardConfirmEnabled(PeripheralGuard *guard);
 
-/**
- * @brief 通知标定已完成，状态进入安全失能待命态
- * @param guard 守护对象指针
+  /**
+ * @brief 失能外设并原子执行 on_disable（Enabled -> Disabled）
  */
-void PeripheralGuardNotifyCalibrated(PeripheralGuard *guard);
+  bool PeripheralGuardDisable(PeripheralGuard *guard);
 
-/**
- * @brief 请求使能外设（进入闭环使能运行态）
- * @note 仅当外设处于 Disabled 待命态且 error_code == 0 时允许使能。
- * @param guard 守护对象指针
- * @return true 成功进入使能态; false 处于故障/离线等非待命状态，拒绝使能
+  /**
+ * @brief 触发故障锁死并原子执行 on_disable（进入 Fault，记录非零 error_code）
  */
-bool PeripheralGuardEnable(PeripheralGuard *guard);
+  void PeripheralGuardTriggerFault(PeripheralGuard *guard, uint32_t error_code);
 
-/**
- * @brief 请求失能外设（退回安全待命态）
- * @param guard 守护对象指针
- * @return true 成功失能; false 失能失败
+  /**
+ * @brief 清除故障并根据通信新鲜度安全退回 Disabled 或 Offline（严禁直跳 Enabled）
  */
-bool PeripheralGuardDisable(PeripheralGuard *guard);
+  bool PeripheralGuardClearFault(PeripheralGuard *guard, uint32_t now_tick);
 
-/**
- * @brief 触发硬件或驱动故障
- * @note 立即切入 Fault 锁死态，切断输出并记录错误码。
- * @param guard 守护对象指针
- * @param error_code 错误码（非零）
+  /**
+ * @brief 获取状态枚举的可读名称
  */
-void PeripheralGuardTriggerFault(PeripheralGuard *guard, uint32_t error_code);
+  const char *PeripheralGetStateName(PeripheralState state);
 
-/**
- * @brief 执行故障清除与自愈恢复
- * @note 调用 ops.on_clear_fault，并在错误码清零后安全退回 Disabled 待命态（严禁直接跳回使能态）。
- * @param guard 守护对象指针
- * @return true 故障清除成功并已恢复待命; false 清除失败
- */
-bool PeripheralGuardClearFault(PeripheralGuard *guard);
-
-/**
- * @brief 获取状态机状态的可读文本字符串
- * @param state 状态枚举
- * @return 状态英文名称
- */
-const char *PeripheralGetStateName(PeripheralState state);
-
-/* ========================================================================= */
-/* 快速内联查询辅助函数                                                      */
-/* ========================================================================= */
-
-/**
- * @brief 检查外设通信是否在线（排除 Uninit 与 Offline）
- */
-static inline bool PeripheralIsOnline(const PeripheralGuard *guard) {
-  if (guard == NULL) {
-    return false;
+  static inline PeripheralState PeripheralGetState(const PeripheralGuard *guard)
+  {
+    if (guard == NULL)
+    {
+      return kPeripheralStateUninit;
+    }
+    return (PeripheralState)guard->state;
   }
-  return (guard->state != kPeripheralStateUninit) &&
-         (guard->state != kPeripheralStateOffline);
-}
 
-/**
- * @brief 检查外设是否已就绪（处于待命 Disabled 或已使能 Enabled 态）
+  /**
+ * @brief 真实在线判定：必须至少收到一帧合法报文且未处于 Offline / Fault / Uninit
  */
-static inline bool PeripheralIsReady(const PeripheralGuard *guard) {
-  if (guard == NULL) {
-    return false;
+  static inline bool PeripheralIsOnline(const PeripheralGuard *guard)
+  {
+    if (guard == NULL)
+    {
+      return false;
+    }
+    PeripheralState st = (PeripheralState)guard->state;
+    return ((guard->flags & kPeripheralFlagHasRx) != 0U) && (st != kPeripheralStateUninit) &&
+           (st != kPeripheralStateOffline) && (st != kPeripheralStateFault);
   }
-  return (guard->state == kPeripheralStateDisabled) ||
-         (guard->state == kPeripheralStateEnabled);
-}
 
-/**
- * @brief 检查外设是否处于正常闭环使能运行态
- */
-static inline bool PeripheralIsEnabled(const PeripheralGuard *guard) {
-  if (guard == NULL) {
-    return false;
+  static inline bool PeripheralIsReady(const PeripheralGuard *guard)
+  {
+    if (guard == NULL)
+    {
+      return false;
+    }
+    PeripheralState st = (PeripheralState)guard->state;
+    return (st == kPeripheralStateDisabled) || (st == kPeripheralStateEnabled);
   }
-  return guard->state == kPeripheralStateEnabled;
-}
 
-/**
- * @brief 检查外设是否处于故障锁死态
- */
-static inline bool PeripheralIsFault(const PeripheralGuard *guard) {
-  if (guard == NULL) {
-    return false;
+  static inline bool PeripheralIsEnabled(const PeripheralGuard *guard)
+  {
+    if (guard == NULL)
+    {
+      return false;
+    }
+    return (PeripheralState)guard->state == kPeripheralStateEnabled;
   }
-  return guard->state == kPeripheralStateFault;
-}
 
-/* ========================================================================= */
-/* 全局外设集中管理器 (PeripheralManager)                                    */
-/* ========================================================================= */
+  static inline bool PeripheralIsFault(const PeripheralGuard *guard)
+  {
+    if (guard == NULL)
+    {
+      return false;
+    }
+    return (PeripheralState)guard->state == kPeripheralStateFault;
+  }
 
-/**
- * @brief 全局外设管理器初始化（幂等，保留先于调度器启动阶段已登记的外设）
- */
-void PeripheralManagerInit(void);
+  /* ======================== 全局集中管理器 (PeripheralManager) ======================== */
 
-/**
- * @brief 复位并清空全局外设管理器登记表（仅用于测试或系统重载）
- */
-void PeripheralManagerReset(void);
-
-/**
- * @brief 登记注册一个外设到管理器中
- * @param guard 外设守护指针
- * @param is_critical 是否为关键外设（若为 true，该外设离线或故障将触发系统级安全联锁）
- * @return true 登记成功; false 登记已满
- */
-bool PeripheralManagerRegister(PeripheralGuard *guard, bool is_critical);
-
-/**
- * @brief 周期性批量更新所有已登记的外设
- * @note 建议在 ManagerTaskLoop (例如 100Hz) 中调用
- * @param now_tick 当前时间戳 (ms)
- */
-void PeripheralManagerUpdateAll(uint32_t now_tick);
-
-/**
- * @brief 检查所有关键外设是否全部在线
- * @return true 全部关键外设在线; false 存在关键外设离线
- */
-bool PeripheralManagerIsAllCriticalOnline(void);
-
-/**
- * @brief 检查是否存在任何关键外设发生硬件故障
- * @return true 存在故障; false 全部关键外设正常
- */
-bool PeripheralManagerHasCriticalFault(void);
-
-/**
- * @brief 全局一键安全急停所有已登记外设并锁存急停状态
- * @note 强制所有处于使能态的外设调用 Disable 退回待命态并下发零电流，
- *       在调用 PeripheralManagerClearEmergencyStop() 解锁前禁止任何外设重新使能
- */
-void PeripheralManagerEmergencyStopAll(void);
-
-/**
- * @brief 解除全局安全急停锁存状态
- */
-void PeripheralManagerClearEmergencyStop(void);
-
-/**
- * @brief 查询当前是否处于全局安全急停锁存状态
- * @return true 处于急停锁存态; false 正常态
- */
-bool PeripheralManagerIsEmergencyStopped(void);
-
-/**
- * @brief 获取发生离线或故障的外设总数
- * @return 异常外设数量
- */
-uint32_t PeripheralManagerGetAbnormalCount(void);
+  void PeripheralManagerInit(void);
+  void PeripheralManagerReset(void);
+  bool PeripheralManagerRegister(PeripheralGuard *guard, bool is_critical);
+  bool PeripheralManagerUnregister(PeripheralGuard *guard);
+  void PeripheralManagerUpdateAll(uint32_t now_tick);
+  bool PeripheralManagerIsAllCriticalOnline(void);
+  bool PeripheralManagerHasCriticalFault(void);
+  void PeripheralManagerEmergencyStopAll(void);
+  void PeripheralManagerClearEmergencyStop(void);
+  bool PeripheralManagerIsEmergencyStopped(void);
+  uint32_t PeripheralManagerGetAbnormalCount(void);
 
 #ifdef __cplusplus
 }

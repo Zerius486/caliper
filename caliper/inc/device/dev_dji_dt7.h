@@ -1,119 +1,136 @@
-#ifndef DEV_DT7_H
-#define DEV_DT7_H
+/**
+ * @file dev_dji_dt7.h
+ * @brief DJI DT7/DR16 遥控器驱动（非单例、18B 环形帧重组、uint16_t 键位掩码与 Seqlock）
+ */
+
+#ifndef DEV_DJI_DT7_H
+#define DEV_DJI_DT7_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "bsp_critical.h"
+#include "bsp_uart.h"
 #include "dev_peripheral.h"
 
-// 遥控器通道值范围和开关位置定义
-enum
+#ifdef __cplusplus
+extern "C"
 {
-  kRcChValueMin = 364,
-  kRcChValueOffset = 1024,
-  kRcChValueMax = 1684,
-  kRcSwUp = 1,
-  kRcSwMid = 3,
-  kRcSwDown = 2,
-};
+#endif
 
-// 遥控器开关状态判断宏
-#define SwitchIsDown(s) ((s) == kRcSwDown) // 开关是否处于下位
-#define SwitchIsMid(s) ((s) == kRcSwMid)   // 开关是否处于中位
-#define SwitchIsUp(s) ((s) == kRcSwUp)     // 开关是否处于上位
+  enum
+  {
+    kDt7FrameLength = 18U,
+    kDt7ChValueMin = 364,
+    kDt7ChValueOffset = 1024,
+    kDt7ChValueMax = 1684,
+    kDt7SwUp = 1U,
+    kDt7SwDown = 2U,
+    kDt7SwMid = 3U,
+  };
 
-// 键盘按键掩码定义
-enum
-{
-  kKeyPressedOffsetW = (1U << 0),
-  kKeyPressedOffsetS = (1U << 1),
-  kKeyPressedOffsetA = (1U << 2),
-  kKeyPressedOffsetD = (1U << 3),
-  kKeyPressedOffsetShift = (1U << 4),
-  kKeyPressedOffsetCtrl = (1U << 5),
-  kKeyPressedOffsetQ = (1U << 6),
-  kKeyPressedOffsetE = (1U << 7),
-  kKeyPressedOffsetR = (1U << 8),
-  kKeyPressedOffsetF = (1U << 9),
-  kKeyPressedOffsetG = (1U << 10),
-  kKeyPressedOffsetZ = (1U << 11),
-  kKeyPressedOffsetX = (1U << 12),
-  kKeyPressedOffsetC = (1U << 13),
-  kKeyPressedOffsetV = (1U << 14),
-  kKeyPressedOffsetB = (1U << 15),
-};
+  enum
+  {
+    kDt7KeyW = (1U << 0),
+    kDt7KeyS = (1U << 1),
+    kDt7KeyA = (1U << 2),
+    kDt7KeyD = (1U << 3),
+    kDt7KeyShift = (1U << 4),
+    kDt7KeyCtrl = (1U << 5),
+    kDt7KeyQ = (1U << 6),
+    kDt7KeyE = (1U << 7),
+    kDt7KeyR = (1U << 8),
+    kDt7KeyF = (1U << 9),
+    kDt7KeyG = (1U << 10),
+    kDt7KeyZ = (1U << 11),
+    kDt7KeyX = (1U << 12),
+    kDt7KeyC = (1U << 13),
+    kDt7KeyV = (1U << 14),
+    kDt7KeyB = (1U << 15),
+  };
 
-// DT7 摇杆与开关数据
-typedef struct
-{
-  int16_t ch0;   // 摇杆通道0（右水平）
-  int16_t ch1;   // 摇杆通道1（右垂直）
-  int16_t ch2;   // 摇杆通道2（左垂直）
-  int16_t ch3;   // 摇杆通道3（左水平）
-  uint8_t sw1;   // 开关1状态
-  uint8_t sw2;   // 开关2状态
-  int16_t wheel; // 拨轮值
-} Dt7Rocker;
+  typedef struct
+  {
+    int16_t ch0;
+    int16_t ch1;
+    int16_t ch2;
+    int16_t ch3;
+    int16_t wheel;
+    uint8_t sw1;
+    uint8_t sw2;
+  } Dt7Rocker;
 
-// DT7 鼠标数据
-typedef struct
-{
-  int16_t x; // 鼠标X轴移动量
-  int16_t y; // 鼠标Y轴移动量
-  int16_t z; // 鼠标Z轴（滚轮）移动量
-  uint8_t l; // 鼠标左键状态
-  uint8_t r; // 鼠标右键状态
-} Dt7Mouse;
+  typedef struct
+  {
+    int16_t x;
+    int16_t y;
+    int16_t z;
+    uint8_t l;
+    uint8_t r;
+  } Dt7Mouse;
 
-// DT7 键盘按键数据
-typedef struct
-{
-  uint8_t w;     // W键状态
-  uint8_t s;     // S键状态
-  uint8_t a;     // A键状态
-  uint8_t d;     // D键状态
-  uint8_t shift; // Shift键状态
-  uint8_t ctrl;  // Ctrl键状态
-  uint8_t q;     // Q键状态
-  uint8_t e;     // E键状态
-  uint8_t r;     // R键状态
-  uint8_t f;     // F键状态
-  uint8_t g;     // G键状态
-  uint8_t z;     // Z键状态
-  uint8_t x;     // X键状态
-  uint8_t c;     // C键状态
-  uint8_t v;     // V键状态
-  uint8_t b;     // B键状态
-} Dt7Key;
+  typedef struct
+  {
+    Dt7Rocker rocker;
+    Dt7Mouse mouse;
+    uint16_t key_mask;
+    uint32_t frame_count;
+    uint32_t last_update_tick;
+    PeripheralState guard_state;
+  } Dt7Snapshot;
 
-// DT7 遥控器对象结构体
-typedef struct
-{
-  Dt7Rocker rocker;                   // 摇杆及开关数据
-  Dt7Mouse mouse;                     // 鼠标数据
-  Dt7Key key;                         // 键盘按键数据
-  volatile uint32_t frame_count;      // 有效遥控帧计数
-  volatile uint32_t last_update_tick; // 最近一次有效帧的系统tick
-  PeripheralGuard guard;              // 统一外设生命周期守护对象
-} Dt7Object;
+  typedef struct
+  {
+    const char *name;
+    BspUartPort *uart;
+    uint32_t timeout_ms; // 0 使用默认 100 ms
+  } Dt7Config;
 
-// DT7 遥控器只读原子快照结构体
-typedef struct
-{
-  Dt7Rocker rocker;            // 摇杆及开关数据
-  Dt7Mouse mouse;              // 鼠标数据
-  Dt7Key key;                  // 键盘按键数据
-  uint32_t frame_count;        // 有效遥控帧计数
-  uint32_t last_update_tick;   // 最近一次有效帧的系统tick
-  PeripheralState guard_state; // 外设守护状态
-} Dt7Snapshot;
+  typedef struct
+  {
+    BspUartPort *uart;
+    // 18 B 帧重组缓冲（彻底解决 512 B / 128 B 环形 DMA 在 HT/TC 边界截断丢帧问题）
+    uint8_t asm_buf[kDt7FrameLength];
+    uint8_t asm_len;
+    uint32_t last_byte_tick;
+    bool has_byte_tick;
 
-extern Dt7Object g_dt7_object;
+    BspSeqlock seq;
+    Dt7Rocker rocker;
+    Dt7Mouse mouse;
+    uint16_t key_mask;
+    uint32_t frame_count;
+    uint32_t last_update_tick;
 
-void Dt7Init(void);
-void Dt7RxCallback(uint8_t *rx_buffer, uint16_t length);
-bool Dt7GetSnapshot(Dt7Snapshot *out);
-uint32_t Dt7FrameCount(void);
-uint32_t Dt7LastUpdateTick(void);
+    PeripheralGuard guard;
+  } Dt7Receiver;
 
-#endif // DEV_DT7_H
+  bool Dt7Init(Dt7Receiver *rc, const Dt7Config *cfg);
+  void Dt7FeedBytes(Dt7Receiver *rc, const uint8_t *data, uint16_t len, uint32_t now_ms);
+  bool Dt7GetSnapshot(const Dt7Receiver *rc, Dt7Snapshot *out);
+
+  static inline bool Dt7KeyPressed(const Dt7Snapshot *snap, uint16_t key_mask)
+  {
+    return (snap != NULL) && ((snap->key_mask & key_mask) != 0U);
+  }
+
+  static inline bool Dt7SwitchIsUp(uint8_t sw)
+  {
+    return sw == kDt7SwUp;
+  }
+
+  static inline bool Dt7SwitchIsMid(uint8_t sw)
+  {
+    return sw == kDt7SwMid;
+  }
+
+  static inline bool Dt7SwitchIsDown(uint8_t sw)
+  {
+    return sw == kDt7SwDown;
+  }
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // DEV_DJI_DT7_H

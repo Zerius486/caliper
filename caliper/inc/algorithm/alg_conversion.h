@@ -1,3 +1,8 @@
+/**
+ * @file alg_conversion.h
+ * @brief 纯 C11 单位换算、编码器转换与通用标量数学内联工具
+ */
+
 #ifndef ALG_CONVERSION_H
 #define ALG_CONVERSION_H
 
@@ -5,128 +10,112 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846f
 #endif
 
-/* 通用标量数学工具 ----------------------------------------------------------*/
+#define ALG_PI_F 3.14159265358979323846f
+#define ALG_TWO_PI_F 6.28318530717958647692f
+#define ALG_HALF_PI_F 1.57079632679489661923f
 
-/**
- * @brief 浮点标量限幅
- * @param value 输入值
- * @param lower 下限
- * @param upper 上限
- * @return 限幅后的值
- */
-static inline float MathClamp(float value, float lower, float upper)
-{
-  if (isnan(value))
+  static inline float MathClamp(float value, float min_val, float max_val)
   {
-    return fminf(fmaxf(0.0f, lower), upper);
-  }
-  return fminf(fmaxf(value, lower), upper);
-}
-
-/**
- * @brief 浮点死区滤波
- * @param value 输入值
- * @param threshold 死区半宽阈值（正数）
- * @return 处于死区内返回0，否则原值返回
- */
-static inline float MathDeadband(float value, float threshold)
-{
-  if (fabsf(value) < threshold)
-  {
-    return 0.0f;
-  }
-  return value;
-}
-
-/**
- * @brief 符号函数
- * @param value 输入值
- * @return 正数返回1.0f，负数返回-1.0f，零返回0.0f
- */
-static inline float MathSign(float value)
-{
-  if (value > 0.0f)
-  {
-    return 1.0f;
-  }
-  if (value < 0.0f)
-  {
-    return -1.0f;
-  }
-  return 0.0f;
-}
-
-/**
- * @brief 将角度归一化至 [-pi, pi] 闭区间
- * @param angle 输入角度（rad）
- * @return 归一化后的角度（rad）
- */
-static inline float MathWrapPi(float angle)
-{
-  if (!isfinite(angle))
-  {
-    return 0.0f;
-  }
-  const float kPi = 3.14159265358979323846f;
-  const float kTwoPi = 6.28318530717958647692f;
-  if (angle > kPi)
-  {
-    if (angle <= kPi + kTwoPi)
+    if (!isfinite(value))
     {
-      return angle - kTwoPi;
+      return 0.0f;
     }
-    return remainderf(angle, kTwoPi);
-  }
-  if (angle < -kPi)
-  {
-    if (angle >= -kPi - kTwoPi)
+    if (value < min_val)
     {
-      return angle + kTwoPi;
+      return min_val;
     }
-    return remainderf(angle, kTwoPi);
+    if (value > max_val)
+    {
+      return max_val;
+    }
+    return value;
   }
-  return angle;
-}
 
-/**
- * @brief 将角度归一化至 [0, 2*pi) 前闭后开区间
- * @param angle 输入角度（rad）
- * @return 归一化后的角度（rad）
- */
-static inline float MathWrap2Pi(float angle)
-{
-  float wrapped = fmodf(angle, 2.0f * (float)M_PI);
-  if (wrapped < 0.0f)
+  static inline float MathDeadband(float value, float threshold)
   {
-    wrapped += 2.0f * (float)M_PI;
+    if (!isfinite(value) || !isfinite(threshold))
+    {
+      return 0.0f;
+    }
+    float th = fabsf(threshold);
+    return (fabsf(value) < th) ? 0.0f : value;
   }
-  return wrapped;
+
+  static inline float MathSign(float value)
+  {
+    if (!isfinite(value) || value == 0.0f)
+    {
+      return 0.0f;
+    }
+    return (value > 0.0f) ? 1.0f : -1.0f;
+  }
+
+  static inline float MathWrapPi(float angle)
+  {
+    if (!isfinite(angle))
+    {
+      return 0.0f;
+    }
+    float wrapped = fmodf(angle + ALG_PI_F, ALG_TWO_PI_F);
+    if (wrapped < 0.0f)
+    {
+      wrapped += ALG_TWO_PI_F;
+    }
+    wrapped -= ALG_PI_F;
+    if (wrapped >= ALG_PI_F)
+    {
+      wrapped -= ALG_TWO_PI_F;
+    }
+    return wrapped;
+  }
+
+  static inline float MathWrap2Pi(float angle)
+  {
+    if (!isfinite(angle))
+    {
+      return 0.0f;
+    }
+    float wrapped = fmodf(angle, ALG_TWO_PI_F);
+    if (wrapped < 0.0f)
+    {
+      wrapped += ALG_TWO_PI_F;
+    }
+    // 防止极小负数（如 -1e-9f）在 float32 加 2π 后舍入到闭端点 2π
+    if (wrapped >= ALG_TWO_PI_F)
+    {
+      wrapped = 0.0f;
+    }
+    return wrapped;
+  }
+
+  static inline float MathAngleDiff(float target, float current)
+  {
+    if (!isfinite(target) || !isfinite(current))
+    {
+      return 0.0f;
+    }
+    return MathWrapPi(target - current);
+  }
+
+  float RpmToRadS(float rpm);
+  float RadSToRpm(float rad_s);
+  float RadianToDegree(float rad);
+  float DegreeToRadian(float deg);
+  float EncoderToRadian(uint16_t encoder);
+  float EncoderToDegree(uint16_t encoder);
+  float EncoderBitsToRadian(uint32_t raw, uint8_t bits);
+
+#ifdef __cplusplus
 }
-
-/**
- * @brief 计算从当前角度到目标角度的最短有向差角（[-pi, pi]）
- * @param target 目标角度（rad）
- * @param current 当前角度（rad）
- * @return 最短旋转差角（rad）
- */
-static inline float MathAngleDiff(float target, float current)
-{
-  return MathWrapPi(target - current);
-}
-
-/* 常用物理量与编码器转换接口 ------------------------------------------------*/
-
-float RpmToRadS(float rpm);
-float RadSToRpm(float rad_s);
-float EncoderToRadian(uint16_t encoder_value);
-uint16_t RadianToEncoder(float radian);
-float RadianToDegree(float radian);
-float DegreeToRadian(float degree);
-float EncoderToDegree(uint16_t encoder_value);
-uint16_t DegreeToEncoder(float degree);
+#endif
 
 #endif // ALG_CONVERSION_H

@@ -13,7 +13,7 @@ pwr_supply = "ldo"
 
 [hal]
 timebase = "TIM6"
-timebase_irq_priority = 15
+timebase_irq_priority = 4
 rtos = "freertos"
 
 [linker]
@@ -33,9 +33,24 @@ zero_init = true
 
 [linker.sections.dtcmram]
 region = "DTCM"
-align = 4
+align = 8
 noload = true
 zero_init = true
+
+[linker.sections.bkpsram_log]
+region = "BKPSRAM"
+align = 8
+noload = true
+zero_init = false
+
+[mpu.regions.null_guard]
+origin = 0x00000000
+size = 0x20
+cacheable = false
+bufferable = false
+shareable = false
+exec = false
+access = "none"
 
 [mpu.regions.ram_d2]
 origin = 0x30000000
@@ -64,10 +79,10 @@ shareable = false
 exec = false
 access = "none"
 
-[peripherals.gpio.key__input]
+[peripherals.gpio.user_key]
 pin = "PA15"
 mode = "input"
-label = "KEY__INPUT"
+label = "USER_KEY"
 
 [peripherals.gpio.bmi088_accel_cs]
 pin = "PC0"
@@ -76,23 +91,23 @@ speed = "very_high"
 initial = "high"
 label = "BMI088_ACCEL_CS"
 
-[peripherals.gpio.dc24_1__output]
+[peripherals.gpio.power_out2_en]
 pin = "PC13"
 mode = "output_pp"
 initial = "high"
-label = "DC24_1__OUTPUT"
+label = "POWER_OUT2_EN"
 
-[peripherals.gpio.dc24_0__output]
+[peripherals.gpio.power_out1_en]
 pin = "PC14"
 mode = "output_pp"
 initial = "high"
-label = "DC24_0__OUTPUT"
+label = "POWER_OUT1_EN"
 
-[peripherals.gpio.dc5__output]
+[peripherals.gpio.power_5v_en]
 pin = "PC15"
 mode = "output_pp"
 initial = "high"
-label = "DC5__OUTPUT"
+label = "POWER_5V_EN"
 
 [peripherals.gpio.bmi088_gyro_cs]
 pin = "PC3"
@@ -101,15 +116,16 @@ speed = "very_high"
 initial = "high"
 label = "BMI088_GYRO_CS"
 
-[peripherals.gpio.bmi088_accel_interrupt]
+[peripherals.gpio.bmi088_accel_int]
 pin = "PE10"
 mode = "input"
-label = "BMI088_ACCEL_INTERRUPT"
+label = "BMI088_ACCEL_INT"
 
-[peripherals.gpio.bmi088_gyro__interrupt]
+[peripherals.gpio.bmi088_gyro_int]
 pin = "PE12"
-mode = "input"
-label = "BMI088_GYRO__INTERRUPT"
+mode = "exti_rising"
+irq_priority = 5
+label = "BMI088_GYRO_INT"
 
 [peripherals.uart.UART5]
 baud = 100000
@@ -119,6 +135,7 @@ word_length = 9
 stop_bits = 2
 parity = "even"
 irq = true
+irq_priority = 7
 
 [peripherals.uart.UART5.dma.rx]
 stream = "DMA1_Stream4"
@@ -126,12 +143,14 @@ mode = "circular"
 priority = "low"
 fifo = false
 irq = true
+irq_priority = 7
 
 [peripherals.uart.UART7]
 baud = 921600
 tx = "PE8"
 rx = "PE7"
 irq = true
+irq_priority = 8
 
 [peripherals.uart.UART7.dma.rx]
 stream = "DMA1_Stream7"
@@ -139,6 +158,7 @@ mode = "circular"
 priority = "low"
 fifo = false
 irq = true
+irq_priority = 8
 
 [peripherals.uart.UART7.dma.tx]
 stream = "DMA2_Stream0"
@@ -147,12 +167,14 @@ priority = "low"
 fifo = true
 fifo_threshold = "full"
 irq = true
+irq_priority = 8
 
 [peripherals.uart.USART1]
 baud = 921600
 tx = "PA9"
 rx = "PA10"
 irq = true
+irq_priority = 8
 
 [peripherals.uart.USART1.dma.rx]
 stream = "DMA1_Stream5"
@@ -160,6 +182,7 @@ mode = "circular"
 priority = "low"
 fifo = false
 irq = true
+irq_priority = 8
 
 [peripherals.uart.USART1.dma.tx]
 stream = "DMA1_Stream6"
@@ -168,12 +191,14 @@ priority = "low"
 fifo = true
 fifo_threshold = "full"
 irq = true
+irq_priority = 8
 
 [peripherals.uart.USART10]
 baud = 921600
 tx = "PE3"
 rx = "PE2"
 irq = true
+irq_priority = 7
 
 [peripherals.uart.USART10.dma.rx]
 stream = "DMA2_Stream1"
@@ -181,13 +206,16 @@ mode = "circular"
 priority = "low"
 fifo = false
 irq = true
+irq_priority = 7
 
 [peripherals.uart.USART10.dma.tx]
 stream = "DMA2_Stream2"
 mode = "normal"
 priority = "low"
-fifo = false
+fifo = true
+fifo_threshold = "full"
 irq = true
+irq_priority = 7
 
 [peripherals.uart.USART2]
 baud = 1000000
@@ -195,21 +223,24 @@ tx = "PD5"
 rx = "PD6"
 rs485_de = "PD4"
 irq = true
+irq_priority = 6
 
 [peripherals.uart.USART2.dma.rx]
 stream = "DMA1_Stream1"
 mode = "circular"
-priority = "low"
+priority = "medium"
 fifo = false
 irq = true
+irq_priority = 6
 
 [peripherals.uart.USART2.dma.tx]
 stream = "DMA1_Stream0"
 mode = "normal"
-priority = "low"
+priority = "medium"
 fifo = true
 fifo_threshold = "full"
 irq = true
+irq_priority = 6
 
 [peripherals.uart.USART3]
 baud = 1000000
@@ -217,21 +248,24 @@ tx = "PD8"
 rx = "PD9"
 rs485_de = "PB14"
 irq = true
+irq_priority = 6
 
 [peripherals.uart.USART3.dma.rx]
 stream = "DMA1_Stream2"
 mode = "circular"
-priority = "low"
+priority = "medium"
 fifo = false
 irq = true
+irq_priority = 6
 
 [peripherals.uart.USART3.dma.tx]
 stream = "DMA1_Stream3"
 mode = "normal"
-priority = "low"
+priority = "medium"
 fifo = true
 fifo_threshold = "full"
 irq = true
+irq_priority = 6
 
 [peripherals.spi.SPI2]
 mode = "master"
@@ -243,21 +277,24 @@ cpol = "high"
 cpha = "2edge"
 data_size = 8
 irq = true
+irq_priority = 5
 
 [peripherals.spi.SPI2.dma.rx]
 stream = "DMA2_Stream3"
 mode = "normal"
-priority = "low"
+priority = "high"
 fifo = true
 fifo_threshold = "full"
 irq = true
+irq_priority = 5
 
 [peripherals.spi.SPI2.dma.tx]
 stream = "DMA2_Stream4"
 mode = "normal"
-priority = "low"
+priority = "high"
 fifo = false
 irq = true
+irq_priority = 5
 
 [peripherals.tim.TIM3]
 prescaler = 239
@@ -274,6 +311,7 @@ seg1 = 31
 seg2 = 8
 sjw = 8
 irq = true
+irq_priority = 5
 
 [peripherals.can.FDCAN2]
 tx = "PB6"
@@ -284,6 +322,7 @@ seg1 = 31
 seg2 = 8
 sjw = 8
 irq = true
+irq_priority = 5
 
 [peripherals.can.FDCAN3]
 tx = "PD13"
@@ -294,10 +333,11 @@ seg1 = 31
 seg2 = 8
 sjw = 8
 irq = true
+irq_priority = 5
 
 [build]
 preset = "Debug"
-extra_cflags = ["-fstack-usage"]
+extra_cflags = ["-fstack-usage", "-fno-math-errno"]
 use_printf_float = false
 stack_size = 0x1000
 

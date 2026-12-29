@@ -1,14 +1,7 @@
 /**
  * @file bringup_motor_demo.c
- * @brief 标准单 DM 电机匀速闭环 / 纯力矩开环诊断 Bring-up Demo（基于 app_seria_link）
- * @note
- * - 上电默认安全失能（0xFD），支持速度闭环与纯力矩开环诊断模式切换。
- * - 默认必带 dm_err_code 遥测通道与 TRQ_SAT 饱和标志（直接读取 PidObject.is_saturated）。
+ * @brief 标准单 DM 电机匀速闭环 / 纯力矩开环诊断 Bring-up Demo（基于 bringup_common）
  */
-
-#include "FreeRTOS.h"
-#include "cmsis_os2.h"
-#include "task.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -16,38 +9,10 @@
 #include <string.h>
 
 #include "alg_conversion.h"
-#include "alg_motion.h"
 #include "alg_pid.h"
-#include "app_seria_link.h"
-#include "board_config.h"
-#include "bsp_fdcan.h"
-#include "dev_dm_motor.h"
-#include "dev_peripheral.h"
+#include "alg_trajectory.h"
+#include "bringup_common.h"
 
-#ifndef BRINGUP_CAN_HANDLE
-#define BRINGUP_CAN_HANDLE hfdcan3
-#endif
-#ifndef BRINGUP_UART_HANDLE
-#define BRINGUP_UART_HANDLE huart7
-#endif
-#ifndef BRINGUP_BOARD_CAN_INIT
-#define BRINGUP_BOARD_CAN_INIT board_init_fdcan3
-#endif
-#ifndef BRINGUP_BOARD_UART_INIT
-#define BRINGUP_BOARD_UART_INIT board_init_uart7
-#endif
-#ifndef BRINGUP_BAUDRATE
-#define BRINGUP_BAUDRATE kSeriaDefaultBaudrate
-#endif
-#ifndef BRINGUP_MOTOR_TYPE
-#define BRINGUP_MOTOR_TYPE kDmMotorTypeJ4310
-#endif
-#ifndef BRINGUP_MOTOR_TX_ID
-#define BRINGUP_MOTOR_TX_ID 0x02U
-#endif
-#ifndef BRINGUP_MOTOR_RX_ID
-#define BRINGUP_MOTOR_RX_ID 0x12U
-#endif
 #ifndef BRINGUP_MOTOR_DIR
 #define BRINGUP_MOTOR_DIR 1
 #endif
@@ -69,8 +34,8 @@ enum
 
 typedef enum
 {
-  kDiagModeVelocity = 0, // 速度闭环模式
-  kDiagModeTorque = 1,   // 纯力矩开环诊断模式
+  kDiagModeVelocity = 0U,
+  kDiagModeTorque = 1U,
 } BringupMotorMode;
 
 typedef enum
@@ -108,7 +73,6 @@ typedef enum
 
 #pragma pack(push, 1)
 
-// 54 B 上行帧：必带 dm_err_code 与 TRQ_SAT 状态位
 typedef struct
 {
   uint8_t head[2];      // {0xAA, 0x55}
@@ -118,10 +82,10 @@ typedef struct
   float omega;          // CH3: 反馈角速度 (rad/s)
   float vel_err;        // CH4: 速度误差 (rad/s)
   float angle_rad;      // CH5: 连续反馈角度 (rad)
-  float torque_cmd;     // CH6: 下发力矩指令 (Nm)
-  float torque_fb;      // CH7: 电机反馈力矩 (Nm)
+  float torque_cmd;     // CH6: 下发力矩指令 (N·m)
+  float torque_fb;      // CH7: 电机反馈力矩 (N·m)
   float dm_err_code;    // CH8: DM 原始 error_code (0..15)
-  float tau_ff;         // CH9: 前馈/开环诊断力矩 (Nm)
+  float tau_ff;         // CH9: 前馈/开环诊断力矩 (N·m)
   float temp_max;       // CH10: MOS/转子最高温度 (degC)
   uint32_t rx_count;    // CH11: 累计接收帧数
   uint32_t drop_count;  // CH12: UART 发送丢帧数
@@ -133,11 +97,11 @@ typedef struct
 _Static_assert(sizeof(BringupMotorTelemetryFrame) == 54U,
                "BringupMotorTelemetryFrame must be 54 bytes");
 
-static DmMotor s_motor;
-static DmMotorServiceTracker s_tracker;
-static DmMotorServiceConfig s_svc_cfg;
-static SeriaLink s_link;
-static volatile uint32_t s_rx_count = 0U;
+static const BringupAppSpec kMotorSpec = {
+    .task_name = "BringupMotor",
+    .period_ms = kControlPeriodMs,
+    .motor_direction = BRINGUP_MOTOR_DIR,
+};
 
 static PidObject s_vel_pid;
 static MotionRamp s_vel_ramp;
@@ -156,77 +120,73 @@ static float s_tau_ff = 0.0f;
 static float s_open_torque = 0.0f;
 static float s_torque_max = 2.0f;
 
-static const osThreadAttr_t s_task_attr = {
-    .name = "BringupMotor",
-    .stack_size = 1024 * 4,
-    .priority = (osPriority_t)osPriorityNormal,
-};
-
-static float SanitizeFloat(float v)
+const BringupAppSpec *BringupGetSpec(void)
 {
-  return isfinite(v) ? v : 0.0f;
+  return &kMotorSpec;
 }
 
-static bool InRange(float v, float lo, float hi)
+void BringupOnInit(BringupContext *ctx)
 {
-  return isfinite(v) && v >= lo && v <= hi;
+  (void)ctx;
+  const float dt = (float)kControlPeriodMs * 0.001f;
+  PidConfig vel_cfg;
+  PidConfigInit(&vel_cfg);
+  vel_cfg.kp = 0.20f;
+  vel_cfg.ki = 1.50f;
+  vel_cfg.kd = 0.0f;
+  vel_cfg.sampling_time = dt;
+  vel_cfg.output_max = s_torque_max;
+  vel_cfg.integral_max = s_torque_max;
+  vel_cfg.derivative_on_feedback = true;
+  (void)PidInit(&s_vel_pid, &vel_cfg);
+  MotionRampReset(&s_vel_ramp, 0.0f);
 }
 
-static void MotorCanRxCallback(uint32_t std_id, uint8_t *rx_buffer)
+static bool MotorPreEnableSafe(bool online, bool dm_fault, float temp_max, float omega)
 {
-  if (std_id != BRINGUP_MOTOR_RX_ID || rx_buffer == NULL)
-  {
-    return;
-  }
-  DmMotorUpdate(&s_motor, rx_buffer);
-  s_rx_count++;
+  return !s_estop && !s_safety_tripped && online && !dm_fault && isfinite(omega) &&
+         (temp_max < kMaxSafeTempC) && (fabsf(omega) <= kMaxSafeOmega);
 }
 
-static void MotorUartRxCallback(uint8_t *rx_buffer, uint16_t rx_length)
-{
-  SeriaLinkFeedBytes(&s_link, rx_buffer, rx_length);
-}
-
-static void ApplyCommand(const SeriaRxCommand *cmd, bool online)
+static void ApplyCommand(const SeriaRxCommand *cmd, bool can_enable)
 {
   if (cmd->cmd == (uint8_t)kSeriaCmdSetParam)
   {
     switch ((BringupMotorParamId)cmd->param_id)
     {
     case kMotorParamTargetVel:
-      if (InRange(cmd->value, kTargetVelMin, kTargetVelMax))
+      if (BringupInRange(cmd->value, kTargetVelMin, kTargetVelMax))
       {
         s_target_vel = cmd->value;
       }
       break;
     case kMotorParamVelKp:
-      if (InRange(cmd->value, 0.0f, 2.0f))
+      if (BringupInRange(cmd->value, 0.0f, 2.0f))
       {
         (void)PidSetGains(&s_vel_pid, cmd->value, s_vel_pid.ki, s_vel_pid.kd);
       }
       break;
     case kMotorParamVelKi:
-      if (InRange(cmd->value, 0.0f, 15.0f))
+      if (BringupInRange(cmd->value, 0.0f, 15.0f))
       {
         (void)PidSetGains(&s_vel_pid, s_vel_pid.kp, cmd->value, s_vel_pid.kd);
       }
       break;
     case kMotorParamTauFf:
-      if (InRange(cmd->value, -3.0f, 3.0f))
+      if (BringupInRange(cmd->value, -3.0f, 3.0f))
       {
         s_tau_ff = cmd->value;
       }
       break;
     case kMotorParamTorqueMax:
-      if (InRange(cmd->value, kTorqueMaxMin, kTorqueMaxMax))
+      if (BringupInRange(cmd->value, kTorqueMaxMin, kTorqueMaxMax))
       {
         s_torque_max = cmd->value;
-        s_vel_pid.output_max = cmd->value;
-        s_vel_pid.integral_max = cmd->value;
+        (void)PidSetLimits(&s_vel_pid, cmd->value, cmd->value);
       }
       break;
     case kMotorParamOpenTorque:
-      if (InRange(cmd->value, -kTorqueMaxMax, kTorqueMaxMax))
+      if (BringupInRange(cmd->value, -kTorqueMaxMax, kTorqueMaxMax))
       {
         s_open_torque = cmd->value;
       }
@@ -253,7 +213,7 @@ static void ApplyCommand(const SeriaRxCommand *cmd, bool online)
       s_clear_err_req = true;
       break;
     case kMotorActionEnablePos:
-      if (!s_estop && !s_safety_tripped && online)
+      if (can_enable)
       {
         s_mode = kDiagModeVelocity;
         s_target_vel = 2.0f;
@@ -261,7 +221,7 @@ static void ApplyCommand(const SeriaRxCommand *cmd, bool online)
       }
       break;
     case kMotorActionEnableNeg:
-      if (!s_estop && !s_safety_tripped && online)
+      if (can_enable)
       {
         s_mode = kDiagModeVelocity;
         s_target_vel = -2.0f;
@@ -278,7 +238,7 @@ static void ApplyCommand(const SeriaRxCommand *cmd, bool online)
       s_was_closed_loop = false;
       break;
     case kMotorActionEnableTorqueMode:
-      if (!s_estop && !s_safety_tripped && online)
+      if (can_enable)
       {
         s_mode = kDiagModeTorque;
         s_enable_req = true;
@@ -290,231 +250,142 @@ static void ApplyCommand(const SeriaRxCommand *cmd, bool online)
   }
 }
 
-static void BringupMotorTask(void *argument)
+void BringupOnStep(BringupContext *ctx, uint32_t now_ms)
 {
-  (void)argument;
-  const float kDt = (float)kControlPeriodMs * 0.001f;
+  const float dt = (float)kControlPeriodMs * 0.001f;
 
-  // output_max == s_torque_max 仍能通过 s_vel_pid.is_saturated 准确反映内部限幅饱和
-  PidConfig vel_cfg = {
-      .kp = 0.20f,
-      .ki = 1.50f,
-      .kd = 0.0f,
-      .sampling_time = kDt,
-      .inv_dt = 1.0f / kDt,
-      .is_derivativeonfeedback_enabled = true,
-      .is_antiwindup_enabled = true,
-      .output_max = s_torque_max,
-      .integral_max = s_torque_max,
-  };
-  PidInit(&s_vel_pid, &vel_cfg);
-  s_vel_ramp.value = 0.0f;
+  MotorFeedback fb = {0};
+  (void)DmMotorGetFeedback(&ctx->motor, &fb);
+  bool online = PeripheralIsOnline(&ctx->motor.guard) && fb.angle_initialized && (fb.rx_count > 0U);
+  float temp_max = (fb.rx_count > 0U) ? fmaxf(fb.temperature_mos_c, fb.temperature_c) : 0.0f;
+  bool dm_fault = (fb.guard_state == kPeripheralStateFault) ||
+                  ((fb.rx_count > 0U) && DmMotorErrorIsFault((uint8_t)fb.error_code));
 
-  DmMotorServiceConfigInit(&s_svc_cfg);
-  DmMotorServiceReset(&s_tracker);
-  PeripheralManagerInit();
-  DmMotorInit(&s_motor, BRINGUP_MOTOR_TYPE, kDmMotorModeMit,
-              BRINGUP_MOTOR_TX_ID, BRINGUP_MOTOR_RX_ID);
-  DmMotorSetDirection(&s_motor, BRINGUP_MOTOR_DIR);
-  (void)PeripheralManagerRegister(&s_motor.guard, false);
-
-  FdcanInit(&BRINGUP_CAN_HANDLE, MotorCanRxCallback);
-  (void)SeriaLinkInit(&s_link, &BRINGUP_UART_HANDLE, BRINGUP_BAUDRATE,
-                      MotorUartRxCallback);
-
-  for (;;)
+  bool can_enable = MotorPreEnableSafe(online, dm_fault, temp_max, fb.omega_rad_s);
+  SeriaRxCommand cmd;
+  while (SeriaLinkPollCommand(&ctx->link, &cmd))
   {
-    uint32_t now_ms = HAL_GetTick();
-    PeripheralManagerUpdateAll(now_ms);
+    ApplyCommand(&cmd, can_enable);
+    can_enable = MotorPreEnableSafe(online, dm_fault, temp_max, fb.omega_rad_s);
+  }
 
-    uint32_t rx_now = s_rx_count;
-    DmMotorSnapshot snap = {0};
-    (void)DmMotorGetSnapshot(&s_motor, &snap);
-    bool online = PeripheralIsOnline(&s_motor.guard) &&
-                  snap.angle_initialized && (rx_now > 0U);
-    float temp_max =
-        (rx_now > 0U) ? fmaxf(snap.temperature_mos, snap.temperature_rotor)
-                      : 0.0f;
-    bool dm_fault = (snap.guard_state == kPeripheralStateFault) ||
-                    (rx_now > 0U && DmMotorErrorIsFault(snap.error_code));
+  if (s_enable_req && (!online || dm_fault || !isfinite(fb.omega_rad_s) ||
+                       temp_max >= kMaxSafeTempC || fabsf(fb.omega_rad_s) > kMaxSafeOmega))
+  {
+    s_safety_tripped = true;
+    s_enable_req = false;
+    PidReset(&s_vel_pid);
+    s_was_closed_loop = false;
+  }
 
-    SeriaRxCommand cmd;
-    while (SeriaLinkPollCommand(&s_link, &cmd))
+  bool active = s_enable_req && !s_estop && !s_safety_tripped && online && !dm_fault;
+  bool clear_req = s_clear_err_req;
+  s_clear_err_req = false;
+  DmMotorService(&ctx->motor, active, clear_req, now_ms);
+
+  float torque_cmd = 0.0f;
+  bool torque_sat = false;
+  if (active && PeripheralIsEnabled(&ctx->motor.guard))
+  {
+    if (!s_was_closed_loop)
     {
-      ApplyCommand(&cmd, online);
+      MotionRampReset(&s_vel_ramp, MathClamp(fb.omega_rad_s, kTargetVelMin, kTargetVelMax));
+      PidReset(&s_vel_pid);
+      s_was_closed_loop = true;
     }
 
-    if (s_enable_req)
+    if (s_mode == kDiagModeTorque)
     {
-      if (!online || dm_fault || !isfinite(snap.omega) ||
-          temp_max >= kMaxSafeTempC || fabsf(snap.omega) > kMaxSafeOmega)
-      {
-        s_safety_tripped = true;
-        s_enable_req = false;
-        PidReset(&s_vel_pid);
-        s_was_closed_loop = false;
-      }
-    }
-
-    bool active = s_enable_req && !s_estop && !s_safety_tripped && online &&
-                  !dm_fault;
-    float torque_cmd = 0.0f;
-    bool torque_sat = false;
-
-    if (active && snap.guard_state == kPeripheralStateEnabled)
-    {
-      if (!s_was_closed_loop)
-      {
-        s_vel_ramp.value = MathClamp(snap.omega, kTargetVelMin, kTargetVelMax);
-        PidReset(&s_vel_pid);
-        s_was_closed_loop = true;
-      }
-
-      if (s_mode == kDiagModeTorque)
-      {
-        float raw_tau = s_open_torque;
-        torque_cmd = MathClamp(raw_tau, -s_torque_max, s_torque_max);
-        torque_sat = (torque_cmd != raw_tau);
-      }
-      else
-      {
-        float clamped_target =
-            MathClamp(s_target_vel, kTargetVelMin, kTargetVelMax);
-        float vel_ref = MotionRampUpdate(&s_vel_ramp, clamped_target,
-                                         kVelRampRateRadS2, kVelRampRateRadS2,
-                                         kDt);
-        float vel_out = PidCalculate(&s_vel_pid, vel_ref, snap.omega);
-        float raw_tau = vel_out + s_tau_ff;
-        torque_cmd = MathClamp(raw_tau, -s_torque_max, s_torque_max);
-        torque_sat = s_vel_pid.is_saturated || (torque_cmd != raw_tau);
-        if (torque_cmd != raw_tau && s_vel_pid.is_antiwindup_enabled &&
-            s_vel_pid.inv_dt > 0.0f)
-        {
-          PidTrackOutput(&s_vel_pid, torque_cmd - raw_tau, s_vel_pid.inv_dt);
-        }
-      }
+      float raw_tau = s_open_torque;
+      torque_cmd = MathClamp(raw_tau, -s_torque_max, s_torque_max);
+      torque_sat = (torque_cmd != raw_tau);
     }
     else
     {
-      s_was_closed_loop = false;
-      PidReset(&s_vel_pid);
+      float clamped_target = MathClamp(s_target_vel, kTargetVelMin, kTargetVelMax);
+      float vel_ref =
+          MotionRampUpdate(&s_vel_ramp, clamped_target, kVelRampRateRadS2, kVelRampRateRadS2, dt);
+      float vel_out = PidCalculate(&s_vel_pid, vel_ref, fb.omega_rad_s);
+      float raw_tau = vel_out + s_tau_ff;
+      torque_cmd = MathClamp(raw_tau, -s_torque_max, s_torque_max);
+      torque_sat = s_vel_pid.is_saturated || (torque_cmd != raw_tau);
+      if (torque_cmd != raw_tau)
+      {
+        PidTrackOutput(&s_vel_pid, torque_cmd - raw_tau);
+      }
     }
 
-    uint32_t tx_id = 0U;
-    uint8_t tx_data[8] = {0};
-    bool should_tx = false;
-    bool clear_req = s_clear_err_req;
-    s_clear_err_req = false;
-    (void)DmMotorServiceStep(&s_motor, &s_tracker, &s_svc_cfg, active,
-                             clear_req, 0.0f, 0.0f, 0.0f, 0.0f, torque_cmd,
-                             now_ms, &tx_id, tx_data, &should_tx);
-    if (should_tx)
-    {
-      (void)FdcanTransmit(&BRINGUP_CAN_HANDLE, tx_data, 8U, tx_id);
-    }
-
-    if (!s_has_telemetry_tx ||
-        (uint32_t)(now_ms - s_last_telemetry_ms) >= kTelemetryPeriodMs)
-    {
-      s_last_telemetry_ms = now_ms;
-      s_has_telemetry_tx = true;
-
-      float vel_ref_out =
-          (s_mode == kDiagModeTorque)
-              ? 0.0f
-              : (s_was_closed_loop ? s_vel_ramp.value : s_target_vel);
-      float omega_out = online ? snap.omega : 0.0f;
-
-      uint16_t status = 0U;
-      if (online)
-      {
-        status |= (uint16_t)kMotorStatusOnline;
-      }
-      if (s_was_closed_loop)
-      {
-        status |= (uint16_t)kMotorStatusEnabled;
-      }
-      if (s_estop)
-      {
-        status |= (uint16_t)kMotorStatusEstop;
-      }
-      if (s_safety_tripped)
-      {
-        status |= (uint16_t)kMotorStatusTrip;
-      }
-      if (dm_fault)
-      {
-        status |= (uint16_t)kMotorStatusDmFault;
-      }
-      if (s_was_closed_loop && s_mode == kDiagModeVelocity &&
-          fabsf(vel_ref_out - omega_out) <= kAtVelToleranceRadS)
-      {
-        status |= (uint16_t)kMotorStatusAtVel;
-      }
-      if (torque_sat)
-      {
-        status |= (uint16_t)kMotorStatusTorqSat;
-      }
-      if (s_mode == kDiagModeTorque)
-      {
-        status |= (uint16_t)kMotorStatusTorqueMode;
-      }
-
-      SeriaLinkStats stats;
-      SeriaLinkGetStats(&s_link, &stats);
-
-      BringupMotorTelemetryFrame frame;
-      memset(&frame, 0, sizeof(frame));
-      frame.t_ms = now_ms;
-      frame.status_bits = status;
-      frame.vel_ref = SanitizeFloat(vel_ref_out);
-      frame.omega = SanitizeFloat(omega_out);
-      frame.vel_err = SanitizeFloat(online ? (vel_ref_out - omega_out) : 0.0f);
-      frame.angle_rad = SanitizeFloat(online ? snap.angle : 0.0f);
-      frame.torque_cmd = SanitizeFloat(torque_cmd);
-      frame.torque_fb = SanitizeFloat(online ? snap.torque : 0.0f);
-      frame.dm_err_code = (rx_now > 0U) ? (float)snap.error_code : 0.0f;
-      frame.tau_ff = SanitizeFloat(
-          (s_mode == kDiagModeTorque) ? s_open_torque : s_tau_ff);
-      frame.temp_max = SanitizeFloat(temp_max);
-      frame.rx_count = rx_now;
-      frame.drop_count = stats.tx_drop_count;
-
-      (void)SeriaLinkSendFrame(&s_link, (uint8_t *)&frame,
-                               (uint16_t)sizeof(frame));
-    }
-
-    osDelay(kControlPeriodMs);
+    (void)DmMotorSendMit(&ctx->motor, 0.0f, 0.0f, 0.0f, 0.0f, torque_cmd);
   }
-}
-
-void board_init(void)
-{
-  board_core_init();
-  board_gpio_init();
-  BRINGUP_BOARD_CAN_INIT();
-  BRINGUP_BOARD_UART_INIT();
-}
-
-void BoardRtosInit(void)
-{
-  (void)osThreadNew(BringupMotorTask, NULL, &s_task_attr);
-}
-
-void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
-{
-  (void)xTask;
-  (void)pcTaskName;
-  taskDISABLE_INTERRUPTS();
-  for (;;)
+  else
   {
+    s_was_closed_loop = false;
+    PidReset(&s_vel_pid);
   }
-}
 
-void vApplicationMallocFailedHook(void)
-{
-  taskDISABLE_INTERRUPTS();
-  for (;;)
+  if (!s_has_telemetry_tx || (uint32_t)(now_ms - s_last_telemetry_ms) >= kTelemetryPeriodMs)
   {
+    s_last_telemetry_ms = now_ms;
+    s_has_telemetry_tx = true;
+
+    float vel_ref_out =
+        (s_mode == kDiagModeTorque) ? 0.0f : (s_was_closed_loop ? s_vel_ramp.value : s_target_vel);
+    float omega_out = online ? fb.omega_rad_s : 0.0f;
+
+    uint16_t status = 0U;
+    if (online)
+    {
+      status |= (uint16_t)kMotorStatusOnline;
+    }
+    if (s_was_closed_loop)
+    {
+      status |= (uint16_t)kMotorStatusEnabled;
+    }
+    if (s_estop)
+    {
+      status |= (uint16_t)kMotorStatusEstop;
+    }
+    if (s_safety_tripped)
+    {
+      status |= (uint16_t)kMotorStatusTrip;
+    }
+    if (dm_fault)
+    {
+      status |= (uint16_t)kMotorStatusDmFault;
+    }
+    if (s_was_closed_loop && s_mode == kDiagModeVelocity &&
+        fabsf(vel_ref_out - omega_out) <= kAtVelToleranceRadS)
+    {
+      status |= (uint16_t)kMotorStatusAtVel;
+    }
+    if (torque_sat)
+    {
+      status |= (uint16_t)kMotorStatusTorqSat;
+    }
+    if (s_mode == kDiagModeTorque)
+    {
+      status |= (uint16_t)kMotorStatusTorqueMode;
+    }
+
+    SeriaLinkStats stats = {0};
+    SeriaLinkGetStats(&ctx->link, &stats);
+
+    BringupMotorTelemetryFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.t_ms = now_ms;
+    frame.status_bits = status;
+    frame.vel_ref = BringupSanitizeFloat(vel_ref_out);
+    frame.omega = BringupSanitizeFloat(omega_out);
+    frame.vel_err = BringupSanitizeFloat(online ? (vel_ref_out - omega_out) : 0.0f);
+    frame.angle_rad = BringupSanitizeFloat(online ? (float)fb.continuous_angle_rad : 0.0f);
+    frame.torque_cmd = BringupSanitizeFloat(torque_cmd);
+    frame.torque_fb = BringupSanitizeFloat(online ? fb.torque_nm : 0.0f);
+    frame.dm_err_code = (fb.rx_count > 0U) ? (float)fb.error_code : 0.0f;
+    frame.tau_ff = BringupSanitizeFloat((s_mode == kDiagModeTorque) ? s_open_torque : s_tau_ff);
+    frame.temp_max = BringupSanitizeFloat(temp_max);
+    frame.rx_count = fb.rx_count;
+    frame.drop_count = stats.tx_drop_count;
+
+    (void)SeriaLinkSendFrame(&ctx->link, (uint8_t *)&frame, (uint16_t)sizeof(frame));
   }
 }

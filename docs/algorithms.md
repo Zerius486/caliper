@@ -1,143 +1,69 @@
 # 算法说明
 
-通用算法位于 `caliper/inc/algorithm/` 和 `caliper/src/algorithm/`，纯 C11 无外部矩阵库依赖，通过 C 对象与函数组合。下表列出主要模块及用途。
+通用算法位于 `caliper/inc/algorithm/` 和 `caliper/src/algorithm/`，编译为严格纯 C11 静态库 `caliper_alg`（零 HAL/BSP/Device/App/FreeRTOS 头文件可见性、零全局可变状态、全 SI 单位制）。
 
-## 控制与反馈处理
+## 控制与滤波模块
 
-| 模块 | 用途 | 接口或配置 |
+| 模块 | 用途 | 核心接口 |
 | --- | --- | --- |
-| `alg_pid` | 并联 PID，支持梯形积分、微分先行、参考差分前馈、条件积分、死区、限幅与饱和标志 `is_saturated` | `PidInit/Calculate/Reset`；`PidSetGains` 改参（不漂移 `integral_max`），`PidTrackOutput` 跟踪外部限幅 |
-| `alg_gravity_comp` | 含质心相位偏角 $\phi_{\mathrm{CoM}}$ 的 2D/3D 重力补偿与非线性弹簧/扭簧/连杆/查表补偿 | `GravityCompConfigInit/Calculate/Calculate3D` |
-| `alg_ladrc` | 1 阶 / 2 阶 ZOH 离散线性自抗扰控制（LESO + LSEF），区分参考加速度前馈与扰动抵消前馈 | `LadrcInit/Calculate/CalculateFull/Reset`；仅配 $(\omega_0,\omega_c,b_0)$，`LadrcSetPeriodMs` 更新离散步长 $h$，`LadrcTrackTotalOutput` 自动扣除扰动前馈 |
-| `alg_dob` | 一阶 Q 滤波扰动观测器，输出补偿电流 | `DobInit/Update/Reset`；输入实际电流与转子速度 |
-| `alg_td_nl` | 含 Fhan 分段函数的非线性跟踪微分器 | `r` 为跟踪加速度上限，滤波时间 $h\geq\Delta t$ |
-| `alg_lpf` | 一阶低通与二历史输出的递推平滑 | `alpha` 或 `alpha_1/alpha_2` |
-| `alg_median` | 固定 5 点中值滤波 | 抑制孤立尖峰 |
-| `alg_notch` | 二阶陷波 | 中心频率 `f0`、品质因数 `Q`、采样率 `fs` |
+| `alg_pid` | 并联 PID（直接积分 `i_out` 免 1 kHz 除法、微分先行、D 项一阶低通、环绕角模式、无扰调参、`is_saturated`） | `PidConfigInit/Init/Reset/Calculate/SetGains/SetLimits/TrackOutput` |
+| `alg_ladrc` | 1 阶 / 2 阶 ZOH 离散线性自抗扰控制（纯 SI `dt`、双语义前馈、环绕角模式） | `LadrcConfigInit/Init/Reset/SetBandwidths/SetB0/SetDt/Calculate/CalculateFull/TrackTotalOutput` |
+| `alg_dob` | 一阶 Q 滤波扰动观测器，输出补偿电流 | `DobInit/Reset/Update` |
+| `alg_feedforward` | 云台双级前馈（速度/惯量加速度/粘滞/平滑库仑/重力），支持与 `alg_sysid` 联动及联合限幅缩放 | `GimbalFeedforwardConfigInit/Init/Reset/LoadSysidModel/Calculate` |
+| `alg_gravity_comp` | 含质心相位偏角 $\phi_{\mathrm{CoM}}$ 的 2D/3D 重力补偿与线性/多项式/连杆/二分查表弹性补偿 | `GravityCompConfigInit/Calculate/Calculate3D` |
+| `alg_filter` | 一阶 LPF、标准双线性二阶 Butterworth 低通与陷波（Direct Form II Transposed）、6 比较器 5 点中值滤波、Fhan 非线性跟踪微分器 | `Lpf1st*` / `BiquadInitButterworthLpf` / `BiquadInitNotch` / `MedianFilter*` / `TdNl*` |
 
-PID 的 `output_max` 必须为正；`integral_max` 统一定义为**积分输出幅值上限**（与 `output` 同量纲，不随 `ki` 变化）。当 `PidCalculate()` 发生输出限幅时，`pid.is_saturated` 置为 `true`，`pid.raw_output` 保留死区后、限幅前的值。在线调节 `ki`（含 `0` 与非零互切）时，`PidSetGains()` 保持原有 `integral_max` 不变。外部电流限幅或功率分配后，用 `PidTrackOutput()` 反馈“最终执行量减限幅前总请求”的差值。
+### PID 与 LADRC 约定
 
-`alg_ladrc` 采用**零阶保持（ZOH）当前线性扩张状态观测器（LESO）+ 离散状态反馈（LSEF）**，令 $\alpha = 1 - e^{-\omega_0 h}$、$\delta = 1 - e^{-\omega_c h}$，即使 $\omega_0 h$ 较大时也无前向欧拉发散风险：
+- `alg_pid` 中 `integral_max` 明确定义为**积分输出幅值上限**（与 `output` 同量纲，在线切换 `ki` 含 0/非零切换均不漂移）；外部限幅或功率分配后调用 `PidTrackOutput(pid, actual - raw)` 反算回退，避免积分饱和；`pid.is_saturated` 反映内部限幅状态。
+- `alg_ladrc` 采用 ZOH 离散化（$\alpha = 1 - e^{-\omega_0 h}$、$\delta = 1 - e^{-\omega_c h}$）：
+  - **1 阶（速度环）**：$l_1 = \alpha(2-\alpha)$、$l_2 = \alpha^2/h$、$k_p = \delta/h$；
+  - **2 阶（位置环）**：$l_1 = \alpha(3-3\alpha+\alpha^2)$、$l_2 = 3\alpha^2(2-\alpha)/(2h)$、$l_3 = \alpha^3/h^2$、$k_p = \delta^2/h^2$、$k_d = \delta(4-\delta)/(2h)$。
+- `LadrcCalculateFull()` 显式区分参考加速度前馈 `ref_accel_ff`（入 $u_0$ 并保留在 LESO 的 `u_prev` 中）与扰动抵消前馈 `dist_ff`（输出级叠加并从 `u_prev` 扣除），外部限幅后调用 `LadrcTrackTotalOutput()`。
 
-- **1 阶（速度环）**：$l_1 = \alpha(2-\alpha)$、$l_2 = \alpha^2 / h$、$k_p = \delta / h$；
-- **2 阶（位置环）**：$l_1 = \alpha(3-3\alpha+\alpha^2)$、$l_2 = 3\alpha^2(2-\alpha)/(2h)$、$l_3 = \alpha^3/h^2$、$k_p = \delta^2/h^2$、$k_d = \delta(4-\delta)/(2h)$。
-
-DJI 电机（`GM6020` / `M2006` / `M3508`）可通过 `DjiMotorInitLadrc()` 启用 LADRC（速度环自动选 1 阶，位置环自动选 2 阶），并通过 `AppTaskBindPeriod(task_id, DjiMotorLadrcPeriodCallback, &motor)`（或 `LadrcPeriodCallback`）将离散步长 $h$ 自动绑定到对应任务周期 `period_ms * 0.001f`。需要同时注入参考加速度前馈（$\ddot{r}$ / 1 阶 $\dot{r}$）与扰动抵消前馈（重力/摩擦）时，调用 `DjiMotorSetLadrcFeedforward()` 或 `LadrcCalculateFull()`：参考加速度前馈进入 $u_0$ 并保留在 LESO 的 `u_prev` 中避免被观测器抵消，扰动抵消前馈在输出级叠加并从 `u_prev` 中剔除。外部限幅或功率分配后调用 `DjiMotorTrackOutput()`（内部通过 `LadrcTrackTotalOutput()` 自动扣除扰动前馈）防止 LESO 饱和。
-
-DOB 使用名义惯性模型：
+### DOB 模型
 
 $$
-\hat d(s)=Q(s)[K_t i(s)-Js\omega(s)],
-\qquad
-J=J_{\mathrm{motor}}+\frac{J_{\mathrm{load}}}{n^2}
+\hat{d}(s) = Q(s)\bigl[K_t i(s) - J s \omega(s)\bigr], \qquad J = J_{\mathrm{motor}} + \frac{J_{\mathrm{load}}}{n^2}
 $$
 
-$n$ 对应 `reduction_ratio`。$J_{\mathrm{motor}}$ 为转子惯量，$J_{\mathrm{load}}$ 为负载侧惯量，合成后的 $J$ 与输入速度均取转子侧。按 $J\dot\omega=K_ti-d$ 定义阻力矩 $d$，将返回的补偿电流加到控制请求中，再做最终限幅。这里采用电调内部电流环快于机械动态的近似。
+## 状态估计、姿态与基础设施
 
-低通递推为：
-
-$$
-y[n]=\alpha x[n]+(1-\alpha)y[n-1]
-$$
-
-$$
-y[n]=\alpha_1x[n]+\alpha_2y[n-2]+(1-\alpha_1-\alpha_2)y[n-1]
-$$
-
-第一式的 $\alpha$ 越小，响应越慢；第二式按系数直接递推，不自动由截止频率生成 Butterworth 系数。
-
-## 状态估计与姿态
-
-| 模块 | 用途 | 使用条件 |
+| 模块 | 用途 | 核心接口 |
 | --- | --- | --- |
-| `alg_matrix` | 纯 C11 单精度浮点矩阵运算（加/减/乘/转置，1–3 阶解析逆 + 4–8 阶列主元 Gauss-Jordan） | 零内部状态，外部提供数据缓冲区 |
-| `alg_kf` | 通用线性 Kalman 预测与观测更新 | 应用配置 F/B/H/Q/R/P，工作区由调用方提供 |
-| `alg_imu_eskf` | 无奇点 6 态四元数误差状态卡尔曼滤波器（ESKF），分块稀疏预测/Joseph 更新 + `ImuEskfUpdateZupt` 零速修正 | 名义四元数 $q$ 与零偏 $b$，误差状态 $\delta x=[\delta\theta,\delta b]$；原生输出 `Quaternion`（BMI088 默认采用） |
-| `alg_imu_ekf` | 欧拉角 6 状态 EKF（保留兼容，已分块稀疏化 + `ImuEkfUpdateZupt` 零速修正） | 六状态：roll/pitch/yaw 和陀螺零偏 |
-| `alg_quaternion` | 四元数乘法、归一化、欧拉角转换 | 姿态数学 |
-| `alg_euler` | 四元数转欧拉角，姿态及角速度数据结构 | 姿态表达 |
+| `alg_ringbuf` | O(1) 2 的幂次无锁单写单读（SPSC）字节环形缓冲区 | `AlgRingBufInit/Reset/Write/Read/Peek/PeekByte/Skip` |
+| `alg_crc` | 裁判系统 CRC8/CRC16 与 16 项半字节查表 CRC16-Modbus | `GetCrc*/CheckCrc*/AppendCrc*` |
+| `alg_conversion` | 单位换算、编码器解算与标量内联函数（`MathClamp`/`MathWrapPi`/`MathWrap2Pi`/`MathAngleDiff`） | `RpmToRadS` / `RadianToDegree` / `EncoderBitsToRadian` |
+| `alg_matrix` | 纯 C11 矩阵运算、尺度无关奇异判定、3×3 对称正定 Cholesky 求逆与 4–8 阶列主元 Gauss-Jordan | `AlgMatrix*` / `AlgMatrixCholeskyInverse3x3` |
+| `alg_attitude` | 四元数、ZYX 欧拉角、旋转矩阵、$\mathrm{SO}(3)$ 指数映射与严格欧拉角速度投影 | `Quaternion*` / `EulerToQuaternion` / `So3Exp` / `BodyGyroToEulerRate` |
+| `alg_lever_arm` | IMU 刚体杆臂效应（切向/向心加速度）补偿至质心 | `LeverArmCompensatorInit/Reset/SetArm/Update` |
+| `alg_imu_eskf` | 无奇点 6 态四元数误差状态卡尔曼滤波器（对称 Joseph 更新、3×3 Cholesky 逆、静止 ZUPT） | `ImuEskfInit/Reset/SetState/Update/UpdateZupt/GetState` |
+| `alg_imu_ahrs` | 纯 C11 姿态解算管线（安装矩阵、非阻塞静止标定、杆臂补偿、ESKF 与保守 ZUPT，与硬件驱动完全解耦） | `ImuAhrsConfigInit/Init/Reset/StartCalibration/Update/GetOutput` |
+| `alg_kf` | 通用线性卡尔曼滤波器（Joseph 协方差、NaN 观测拦截、支持 `z == NULL` 纯预测推进） | `KfWorkspaceSize/Init/Reset/Deinit/Predict/Update/Step` |
 
-`alg_imu_eskf` 与 `alg_imu_ekf` 采用独立的 `ImuEskf*` / `ImuEkf*` 接口以避免混淆。二者均支持通过 `*UpdateZupt()` 在静止窗直接观测陀螺三轴零偏（使水平静止时的 Yaw 零偏 $b_z$ 可观）；`alg_imu_eskf` 无 $\pm 90^\circ$ 万向锁奇点且无三角函数雅可比开销。BMI088 驱动默认组合 `alg_imu_eskf`、安装修正、先加热（可选预热等待）后标定、降频温度读取、重力扣除、保守 ZUPT 与加热 PID。
+## 底盘运动学、轨迹与功率控制
 
-## 底盘与运动计算
+| 模块 | 用途 | 核心接口 |
+| --- | --- | --- |
+| `alg_trajectory` | 标量斜坡限速器与五次多项式连续轨迹规划器（含目标死区防抖重规划） | `MotionRampReset/Update` / `MotionTrajectoryReset/Update` |
+| `alg_kinetics` | 全向/麦轮/舵轮正逆运动学（闭式对角加权最小二乘正运动学）、轮速等比退饱和、舵轮协调器与三次余弦速度修正 | `ChassisInit/SetParams/SetVelocity/UpdateState/Desaturate/EstimateVelocity` / `SteerSetpoint*` / `SteerSpeedCorrect` |
+| `alg_chassis_kf` | 闭式 3 态轮速/惯导融合滤波器（1D 约 68 B / 2D 约 148 B，补偿小陀螺科里奥利耦合 $\pm\omega_z v$ 并积分世界系位移） | `ChassisSpeedKfConfigInit` / `ChassisSpeedKf1D*` / `ChassisSpeedKf2D*` |
+| `alg_power` | 裁判缓冲能量预算（超电可选）、Active-Set KKT/凸混象限比例分配、多供电域被动损耗预留多级分配与归一化在线 RLS 辨识 | `PowerBudget*` / `PowerEstimate*` / `PowerAllocate` / `PowerAllocateByDomain` / `PowerSysid*` |
 
-### 运动学
-
-`alg_kinetics` 提供全向轮、X 型麦轮和舵轮运动学。输入车体速度 $(v_x,v_y,\omega)$ 与半轮距，输出四轮线速度；舵轮另输出舵角。公共轮序为左前、左后、右后、右前，$x$ 向前、$y$ 向左、逆时针为正。
-
-接口为 `ChassisInit()`、`ChassisSetParams()`、`ChassisSetVelocity()`、`ChassisUpdateState()`。舵轮可用实际舵角选取较短转向路径，超过 $90^\circ$ 时翻转驱动方向，零速保留舵角。
-
-### 轨迹、协调与功率
-
-`alg_motion` 包含：
-
-| 接口 | 功能 |
-| --- | --- |
-| `MotionRampUpdate` | 分别限制标量目标的上升、下降速度 |
-| `MotionTrajectoryReset/Update` | 五次轨迹，目标变化时保持位置、速度、加速度连续；时长由应用指定 |
-| `SteerSetpointReset/Update` | 按轮速加速度、舵向速度生成四舵轮协调目标，含选向滞回与静止预转向 |
-| `SteerSpeedCorrect` | 按实际舵角误差修正驱动轮速 |
-| `ChassisEstimateVelocity` | 由四轮反馈最小二乘反算车体速度，含奇异性检查与加权陀螺约束，输出残差 |
-| `LeverArmCompensatorInit/Reset/SetArm/Update` | IMU 刚体杆臂效应（切向/向心/科里奥利及相对加速度）补偿至质心 |
-| `ChassisSpeedKfConfigInit/Init/Reset/Update` | 3 状态 $[v,a,b_a]$ 轮速/惯导融合滤波器，支持打滑/腾空高方差降权 |
-| `ChassisSpeedKf2DInit/Reset/Update` | 2D 平面速度估计，显式补偿小陀螺旋转科里奥利耦合 $\pm\omega_z v_{y/x}$ |
-| `alg_power` | 裁判缓冲能量预算（超电可选：`PowerBudgetUpdateRefereeOnly` / `PowerBudgetUpdateEx`）、Active-Set KKT/保方向比例功率分配（`PowerAllocate`）、供电域异构多级优先级分配（`PowerAllocateByDomain`，混编电流域与力矩域）与归一化四参数在线 RLS 辨识（`PowerSysid*`） |
-
-五次轨迹不求解额外的速度、加速度或 jerk 约束；协调器限制规划目标，轮胎附着需由实车评价。
-
-三次余弦轮速修正：
+- 三次余弦舵轮速度修正：
 
 $$
-\begin{aligned}
-\delta&=\operatorname{wrap}(\theta_{\mathrm{target}}-\theta_{\mathrm{actual}}),\\
-\phi&=\min(a\lvert\delta\rvert,\pi/2),\\
-v&=v_{\mathrm{target}}\max(\cos\phi,0)^3.
-\end{aligned}
+\delta = \operatorname{wrap}(\theta_{\mathrm{target}} - \theta_{\mathrm{actual}}), \quad \phi = \min(a \lvert \delta \rvert, \pi/2), \quad v = v_{\mathrm{target}} \max(\cos\phi, 0)^3
 $$
 
-$a\geq0$ 调节衰减，0 关闭修正，1 使用原角度误差。输出保留驱动方向。修正结果送入驱动速度环，不写回 `SteerSetpoint.wheels`，避免重复衰减。调用示例见[舵轮驱动速度修正](manual-application.md#舵轮驱动速度修正)。
+- `PowerAllocateByDomain()` 在分配高优先级通道前，先为同供电域内更低优先级电机的不可削减损耗（铁损 $k_{\mathrm{iron}}\omega^2$ + 静耗 $P_0$）预留预算，避免高优先级透支导致总功率越过裁判红线。
 
 ## 在线系统辨识（`alg_sysid`）
 
-`alg_sysid` 基于电流坐标机械模型与窗口积分方程估计等效参数，消除直接差分角速度引入的噪声：
+`alg_sysid` 基于窗口积分机械模型估计等效惯量、粘滞阻尼、库仑摩擦与负载/重力项，支持指数遗忘 RLS（`kSysidExponential`）与信息子空间遗忘 SIFt-RLS（`kSysidSubspace`）：
 
 $$
-i = M\frac{d\omega}{dt} + B\omega + F\operatorname{sign}(\omega) + L,
-\qquad
-M = \frac{J}{K_t} = \frac{1}{b_0},
-\qquad
-B = \frac{b}{K_t}
+\int i\,\mathrm{d}t = M\Delta\omega + B\int\omega\,\mathrm{d}t + F\int\operatorname{sign}(\omega)\,\mathrm{d}t + \int g(\theta)\,\mathrm{d}t
 $$
 
-对采样窗口积分后通过递推 RLS（可选指数遗忘 `kSysidExponential` 或子空间遗忘 `kSysidSubspace` / SIFt-RLS）在线更新参数，并采用原地 Cholesky 求逆降低 Debug 栈占用：
-
-$$
-\int i\,dt = M\Delta\omega + B\int\omega\,dt + F\int\operatorname{sign}(\omega)\,dt + L\Delta t
-$$
-
-通过 `SysidConfig.gravity_mode` 可选重力基函数模式（默认 `kSysidGravityNone` 保持 4 参数兼容；`kSysidGravityCos` 用 $\cos\theta$ 替代常数偏置避免小行程 Pitch 共线；`kSysidGravityCosSin` 为 5 参数 $[\Delta\omega,\int\omega,\int\operatorname{sign}\omega,\int\cos\theta,\int\sin\theta]$，同时辨识重力幅值与零位偏置角）。
-
-- 接口：`SysidInit()`、`SysidUpdate()` / `SysidUpdateWithAngle()`、`SysidGetModel()`、`SysidPredictionInit/Update/UpdateWithAngle/GetResult()`。
-- 辨识得到的 $M, B, F$（及可选重力幅值/零位角）可通过 `GimbalFeedforwardLoadSysidModel()` 直接装入前馈参数（`GimbalFeedforwardCalculate()` 同步输出分项 `accel_ff`、`dist_ff` 与汇总 `output_ff`），也可取 $b_0 = 1/M$ 作为 `alg_ladrc` 的标称控制增益。
-- 注意区分电流坐标惯量 $M$（$\mathrm{A\,s^2/rad}$）与 `alg_dob` 使用的转子侧物理惯量 $J$（$\mathrm{kg\,m^2}$）。
-
-## 数值与通信辅助
-
-| 模块 | 功能 |
-| --- | --- |
-| `alg_conversion` | 转速、角度、弧度、编码器转换及通用标量数学内联工具 |
-| `alg_crc` | CRC8、CRC16（裁判协议）与 CRC16-Modbus（`GetCrc16Modbus` / `CheckCrc16Modbus`，对齐 `seria`） |
-
-## 控制链组合
-
-| 机构 | 调用顺序 |
-| --- | --- |
-| 云台、舵向、拨弹 | 轨迹/TD → 位置外环 → 速度内环 → 可选前馈与 DOB → 限幅发送 |
-| 驱动轮、摩擦轮 | 速度 PI/PID → 可选补偿 → 限幅发送 |
-| 全向、麦轮底盘 | 车体目标 → 运动学 → 各轮速度环 |
-| 舵轮底盘 | 车体目标 → 协调目标 → 实际舵角轮速修正 → 驱动速度环；舵角目标送位置环 |
-
-DJI 驱动已封装速度与位置串级控制、连续角度展开。GM6020 通过 $\theta+\omega\Delta t$ 选择等价目标角度分支。DOB、功率分配和整定由应用接入。
-
-对象和矩阵工作区可静态分配，调用周期由应用保持。板端用时测量使用 `bsp_profile`，接入方法见[应用开发](manual-application.md#4-编译与测量)。
-
+支持 `kSysidGravityNone`（4 参数）、`kSysidGravityCos`（4 参数 $\cos\theta$）与 `kSysidGravityCosSin`（5 参数 $\cos\theta/\sin\theta$）。热路径中 `SysidSubspaceUpdate` 与 `SysidValidate` 均以 `noinline` 隔离大栈帧，将 1 kHz 常规更新栈深压至约 144 B。

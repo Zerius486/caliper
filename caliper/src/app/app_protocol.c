@@ -1,109 +1,75 @@
-/**
- * @file app_protocol.c
- * @brief 机器人通信协议实现
- * @attention
- * 本文件与 app_robot.c 平级，按机器人需求配置协议编解码和通信外设。
- */
-
 #include "app_protocol.h"
 
 #include <math.h>
-#include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "alg_crc.h"
-#include "app_config.h"
+#include "alg_ringbuf.h"
 #include "bsp_critical.h"
-#include "bsp_stream.h"
-#include "bsp_uart.h"
-#include "stm32h7xx_hal.h"
+#include "bsp_time.h"
 
 static const float kVisionDefaultBulletSpeed = 24.0f;
 static const float kVisionBulletSpeedMin = 8.0f;
 static const float kVisionBulletSpeedMax = 40.0f;
+static const float kVisionMaxAngleRad = 100.0f;
+static const float kVisionMaxPitchRad = 2.0f;
+static const float kVisionMaxVelRadS = 50.0f;
+static const float kVisionMaxAccRadS2 = 500.0f;
 
-// 编译期与 rm_auto_aim/include/rm_aim/hal/protocol.hpp 严格字节对齐校验
+enum
+{
+  kVisionRxRingCapacity = 256U, // 必须为 2 的幂次
+};
+
 _Static_assert(sizeof(GimbalToVision) == 43U, "GimbalToVision size mismatch");
 _Static_assert(sizeof(VisionToGimbal) == 30U, "VisionToGimbal size mismatch");
 
-GimbalToVision g_gimbal_to_vision = {
+PeripheralGuard g_vision_guard = {0};
+
+static GimbalToVision s_gimbal_to_vision = {
     .head = {'A', 'B'},
     .q = {1.0f, 0.0f, 0.0f, 0.0f},
     .bullet_speed = 24.0f,
 };
 
-VisionToGimbal g_vision_to_gimbal = {
+static VisionToGimbal s_vision_to_gimbal = {
     .head = {'A', 'B'},
 };
 
-PeripheralGuard g_vision_guard = {0};
-
-static UART_HandleTypeDef *s_vision_huart = NULL;
+static BspSeqlock s_cmd_seq = {0};
+static BspUartPort *s_vision_port = NULL;
 static uint32_t s_last_rx_tick_ms = 0U;
+static uint32_t s_last_rx_cycles = 0U;
 static VisionProtocolStats s_vision_stats = {0};
-static uint8_t g_vision_rx_stream[sizeof(VisionToGimbal) * 4U];
-static StreamBuffer g_vision_rx_stream_buffer;
-static bool g_vision_rx_stream_initialized = false;
+static uint8_t s_vision_rx_storage[kVisionRxRingCapacity];
+static AlgRingBuf s_vision_rx_ring = {0};
+static bool s_vision_initialized = false;
 
 static void VisionGuardOfflineHook(void *device_ptr)
 {
   (void)device_ptr;
-  uint32_t primask = BspEnterCritical();
-  g_vision_to_gimbal.mode = 0U;
-  g_vision_to_gimbal.yaw_velocity = 0.0f;
-  g_vision_to_gimbal.yaw_acceleration = 0.0f;
-  g_vision_to_gimbal.pitch_velocity = 0.0f;
-  g_vision_to_gimbal.pitch_acceleration = 0.0f;
-  g_vision_to_gimbal.fire_rate_hz = 0U;
-  BspExitCritical(primask);
+  BspSeqlockWriteBegin(&s_cmd_seq);
+  s_vision_to_gimbal.mode = 0U;
+  s_vision_to_gimbal.yaw_velocity = 0.0f;
+  s_vision_to_gimbal.yaw_acceleration = 0.0f;
+  s_vision_to_gimbal.pitch_velocity = 0.0f;
+  s_vision_to_gimbal.pitch_acceleration = 0.0f;
+  s_vision_to_gimbal.fire_rate_hz = 0U;
+  BspSeqlockWriteEnd(&s_cmd_seq);
 }
 
-void VisionProtocolInit(void)
+static const PeripheralOps kVisionOps = {
+    .on_disable = VisionGuardOfflineHook,
+    .on_offline = VisionGuardOfflineHook,
+    .on_resync = NULL,
+    .on_reconnect_probe = NULL,
+};
+
+static void VisionUartRxThunk(const uint8_t *data, uint16_t len, void *ctx)
 {
-  (void)VisionProtocolInitWithUart(g_app_communication_config.vision_huart);
-}
-
-/**
- * @brief 手动指定视觉串口，自动对齐 921600 波特率并启动环形 DMA 接收
- * @param huart 视觉通信串口句柄（禁止使用 RS485 串口 USART2/USART3）
- * @return true 串口绑定成功; false 串口为空或为 RS485 串口（仍初始化看门狗）
- */
-bool VisionProtocolInitWithUart(UART_HandleTypeDef *huart)
-{
-  PeripheralOps ops = {
-      .on_enable = NULL,
-      .on_disable = VisionGuardOfflineHook,
-      .on_offline = VisionGuardOfflineHook,
-      .on_resync = NULL,
-      .on_clear_fault = NULL,
-      .on_reconnect_probe = NULL,
-  };
-  PeripheralGuardInit(&g_vision_guard, "vision", kPeripheralTypeVision,
-                      kPeripheralDefaultTimeoutVisionMs, &g_vision_to_gimbal,
-                      &ops);
-  (void)PeripheralManagerRegister(&g_vision_guard, false);
-
-  StreamBufferInit(&g_vision_rx_stream_buffer, g_vision_rx_stream,
-                   sizeof(g_vision_rx_stream));
-  g_vision_rx_stream_initialized = true;
-  s_last_rx_tick_ms = 0U;
-  memset(&s_vision_stats, 0, sizeof(s_vision_stats));
-
-  if (huart == NULL || UartIsRs485(huart))
-  {
-    s_vision_huart = NULL;
-    return false;
-  }
-
-  s_vision_huart = huart;
-  (void)UartSetBaudrate(huart, kVisionProtocolBaudrate);
-  UartInit(huart, VisionProtocolRxCallback);
-  return true;
-}
-
-static bool VisionProtocolHeaderIsValid(const uint8_t *data)
-{
-  return data != NULL && data[0] == 'A' && data[1] == 'B';
+  (void)ctx;
+  VisionProtocolFeedBytes(data, len);
 }
 
 static bool VisionProtocolFrameIsValid(const VisionToGimbal *frame)
@@ -118,85 +84,116 @@ static bool VisionProtocolFrameIsValid(const VisionToGimbal *frame)
   float pitch = frame->pitch;
   float pitch_vel = frame->pitch_velocity;
   float pitch_acc = frame->pitch_acceleration;
-  return isfinite(yaw) && isfinite(yaw_vel) && isfinite(yaw_acc) &&
-         isfinite(pitch) && isfinite(pitch_vel) && isfinite(pitch_acc);
+  return isfinite(yaw) && isfinite(yaw_vel) && isfinite(yaw_acc) && isfinite(pitch) &&
+         isfinite(pitch_vel) && isfinite(pitch_acc) && (fabsf(yaw) <= kVisionMaxAngleRad) &&
+         (fabsf(pitch) <= kVisionMaxPitchRad) && (fabsf(yaw_vel) <= kVisionMaxVelRadS) &&
+         (fabsf(pitch_vel) <= kVisionMaxVelRadS) && (fabsf(yaw_acc) <= kVisionMaxAccRadS2) &&
+         (fabsf(pitch_acc) <= kVisionMaxAccRadS2);
 }
 
-void VisionProtocolRxCallback(uint8_t *rx_buffer, uint16_t rx_length)
+bool VisionProtocolInit(BspUartPort *port)
 {
-  if (rx_buffer == NULL || rx_length == 0U)
+  PeripheralGuardInit(&g_vision_guard, "vision", kPeripheralTypeVision,
+                      kPeripheralDefaultTimeoutVisionMs, &s_vision_to_gimbal, &kVisionOps);
+  (void)PeripheralManagerRegister(&g_vision_guard, false);
+
+  (void)AlgRingBufInit(&s_vision_rx_ring, s_vision_rx_storage,
+                       (uint32_t)sizeof(s_vision_rx_storage));
+
+  uint32_t saved = BspEnterCritical();
+  BspSeqlockInit(&s_cmd_seq);
+  memset(&s_vision_to_gimbal, 0, sizeof(s_vision_to_gimbal));
+  s_vision_to_gimbal.head[0] = 'A';
+  s_vision_to_gimbal.head[1] = 'B';
+  memset(&s_gimbal_to_vision, 0, sizeof(s_gimbal_to_vision));
+  s_gimbal_to_vision.head[0] = 'A';
+  s_gimbal_to_vision.head[1] = 'B';
+  s_gimbal_to_vision.q[0] = 1.0f;
+  s_gimbal_to_vision.bullet_speed = kVisionDefaultBulletSpeed;
+  s_last_rx_tick_ms = 0U;
+  s_last_rx_cycles = 0U;
+  memset(&s_vision_stats, 0, sizeof(s_vision_stats));
+  s_vision_port = NULL;
+  s_vision_initialized = true;
+  BspExitCritical(saved);
+
+  if (port == NULL || BspUartIsRs485(port))
+  {
+    return false;
+  }
+
+  s_vision_port = port;
+  (void)BspUartSetBaudrate(port, kVisionProtocolBaudrate);
+  (void)BspUartSetRxCallback(port, VisionUartRxThunk, NULL);
+  return true;
+}
+
+void VisionProtocolFeedBytes(const uint8_t *rx_buffer, uint16_t rx_length)
+{
+  if (!s_vision_initialized || rx_buffer == NULL || rx_length == 0U)
   {
     return;
   }
 
-  if (g_vision_guard.state == kPeripheralStateUninit)
-  {
-    VisionProtocolInit();
-  }
+  (void)AlgRingBufWrite(&s_vision_rx_ring, rx_buffer, rx_length);
 
-  if (!g_vision_rx_stream_initialized)
+  uint8_t raw[sizeof(VisionToGimbal)];
+  while (AlgRingBufReadable(&s_vision_rx_ring) >= sizeof(VisionToGimbal))
   {
-    StreamBufferInit(&g_vision_rx_stream_buffer, g_vision_rx_stream,
-                     sizeof(g_vision_rx_stream));
-    g_vision_rx_stream_initialized = true;
-  }
-  StreamBufferAppend(&g_vision_rx_stream_buffer, rx_buffer, rx_length);
-
-  uint16_t offset = 0U;
-  while ((uint16_t)(g_vision_rx_stream_buffer.length - offset) >=
-         sizeof(VisionToGimbal))
-  {
-    if (!VisionProtocolHeaderIsValid(&g_vision_rx_stream_buffer.buffer[offset]))
+    uint8_t h0 = 0U;
+    uint8_t h1 = 0U;
+    (void)AlgRingBufPeekByte(&s_vision_rx_ring, 0U, &h0);
+    (void)AlgRingBufPeekByte(&s_vision_rx_ring, 1U, &h1);
+    if (h0 != 'A' || h1 != 'B')
     {
-      offset++;
+      AlgRingBufSkip(&s_vision_rx_ring, 1U);
       continue;
     }
 
-    if (!CheckCrc16(&g_vision_rx_stream_buffer.buffer[offset],
-                    sizeof(VisionToGimbal)))
+    (void)AlgRingBufPeek(&s_vision_rx_ring, 0U, raw, (uint32_t)sizeof(raw));
+    if (!CheckCrc16(raw, (uint16_t)sizeof(raw)))
     {
+      uint32_t saved = BspEnterCritical();
       s_vision_stats.crc_error_count++;
-      offset++;
+      BspExitCritical(saved);
+      AlgRingBufSkip(&s_vision_rx_ring, 1U);
       continue;
     }
 
     VisionToGimbal frame;
-    memcpy(&frame, &g_vision_rx_stream_buffer.buffer[offset], sizeof(frame));
-    offset = (uint16_t)(offset + sizeof(VisionToGimbal));
+    memcpy(&frame, raw, sizeof(frame));
+    AlgRingBufSkip(&s_vision_rx_ring, (uint32_t)sizeof(raw));
+
     if (!VisionProtocolFrameIsValid(&frame))
     {
+      uint32_t saved = BspEnterCritical();
       s_vision_stats.invalid_frame_count++;
+      BspExitCritical(saved);
       continue;
     }
 
-    uint32_t now_tick = HAL_GetTick();
-    uint32_t primask = BspEnterCritical();
-    memcpy(&g_vision_to_gimbal, &frame, sizeof(g_vision_to_gimbal));
-    s_last_rx_tick_ms = now_tick;
-    s_vision_stats.rx_frame_count++;
-    BspExitCritical(primask);
-    PeripheralGuardFeed(&g_vision_guard, now_tick);
-  }
+    uint32_t now_ms = BspGetTickMs();
+    uint32_t now_cycles = BspGetCycles();
 
-  StreamBufferConsume(&g_vision_rx_stream_buffer, offset);
+    BspSeqlockWriteBegin(&s_cmd_seq);
+    s_vision_to_gimbal = frame;
+    s_last_rx_tick_ms = now_ms;
+    s_last_rx_cycles = now_cycles;
+    BspSeqlockWriteEnd(&s_cmd_seq);
+
+    uint32_t saved = BspEnterCritical();
+    s_vision_stats.rx_frame_count++;
+    BspExitCritical(saved);
+
+    PeripheralGuardFeed(&g_vision_guard, now_ms);
+  }
 }
 
-/**
- * @brief 获取经看门狗与原子快照保护的视觉控制指令
- * @param out 对齐输出结构体指针
- * @return true 视觉已收到合法首帧且在线有效; false 未就绪/离线/无效（out 已置安全零值）
- */
 bool VisionProtocolGetCommand(VisionToGimbal *out)
 {
   return VisionProtocolSampleCommand(out, 0.0f);
 }
 
-/**
- * @brief 获取视觉控制指令并可选执行 200Hz->1kHz 帧间运动学外推
- * @param out 对齐输出结构体指针
- * @param max_extrapolate_s 最大允许外推时间（s，<=0 关闭外推，推荐 0.015f）
- * @return true 视觉已就绪在线且有效; false 未就绪/离线/无效（out 已置安全零值）
- */
 bool VisionProtocolSampleCommand(VisionToGimbal *out, float max_extrapolate_s)
 {
   if (out == NULL)
@@ -211,13 +208,19 @@ bool VisionProtocolSampleCommand(VisionToGimbal *out, float max_extrapolate_s)
     return false;
   }
 
-  uint32_t rx_tick = 0U;
-  uint32_t primask = BspEnterCritical();
-  memcpy(out, &g_vision_to_gimbal, sizeof(*out));
-  rx_tick = s_last_rx_tick_ms;
-  BspExitCritical(primask);
+  VisionToGimbal snap;
+  uint32_t rx_tick_ms = 0U;
+  uint32_t rx_cycles = 0U;
+  uint32_t seq;
+  do
+  {
+    seq = BspSeqlockReadBegin(&s_cmd_seq);
+    snap = s_vision_to_gimbal;
+    rx_tick_ms = s_last_rx_tick_ms;
+    rx_cycles = s_last_rx_cycles;
+  } while (BspSeqlockReadRetry(&s_cmd_seq, seq));
 
-  if (!VisionProtocolFrameIsValid(out))
+  if (!VisionProtocolFrameIsValid(&snap))
   {
     memset(out, 0, sizeof(*out));
     out->head[0] = 'A';
@@ -225,34 +228,38 @@ bool VisionProtocolSampleCommand(VisionToGimbal *out, float max_extrapolate_s)
     return false;
   }
 
-  if (out->mode != 0U && isfinite(max_extrapolate_s) &&
-      max_extrapolate_s > 0.0f)
+  if (snap.mode != 0U && isfinite(max_extrapolate_s) && max_extrapolate_s > 0.0f)
   {
-    int32_t elapsed_ms = (int32_t)(HAL_GetTick() - rx_tick);
-    if (elapsed_ms > 0)
+    uint32_t elapsed_ms = BspGetTickMs() - rx_tick_ms;
+    float dt = 0.0f;
+    if (elapsed_ms <= 1000U)
     {
-      float dt = (float)elapsed_ms * 0.001f;
-      if (dt > max_extrapolate_s)
-      {
-        dt = max_extrapolate_s;
-      }
-      out->yaw += out->yaw_velocity * dt +
-                  0.5f * out->yaw_acceleration * dt * dt;
-      out->yaw_velocity += out->yaw_acceleration * dt;
-      out->pitch += out->pitch_velocity * dt +
-                    0.5f * out->pitch_acceleration * dt * dt;
-      out->pitch_velocity += out->pitch_acceleration * dt;
+      uint32_t delta_cycles = BspGetCycles() - rx_cycles;
+      float dt_cycles = BspCyclesToUs(delta_cycles) * 1.0e-6f;
+      dt = (dt_cycles > 0.0f) ? dt_cycles : ((float)elapsed_ms * 0.001f);
+    }
+    else
+    {
+      dt = max_extrapolate_s;
+    }
+
+    if (dt > max_extrapolate_s)
+    {
+      dt = max_extrapolate_s;
+    }
+    if (dt > 0.0f)
+    {
+      snap.yaw += snap.yaw_velocity * dt + 0.5f * snap.yaw_acceleration * dt * dt;
+      snap.yaw_velocity += snap.yaw_acceleration * dt;
+      snap.pitch += snap.pitch_velocity * dt + 0.5f * snap.pitch_acceleration * dt * dt;
+      snap.pitch_velocity += snap.pitch_acceleration * dt;
     }
   }
+
+  *out = snap;
   return true;
 }
 
-/**
- * @brief 根据视觉指令与下位机最大允许射频计算最终拨弹频率（Hz）
- * @param cmd 视觉控制指令指针
- * @param max_frequency_hz 下位机当前热量/机构允许的最大射频（Hz）
- * @return 期望拨弹频率（Hz）；非开火模式或无效指令返回 0.0f
- */
 float VisionProtocolGetFireFrequency(const VisionToGimbal *cmd, float max_frequency_hz)
 {
   if (cmd == NULL || cmd->mode != 2U || !isfinite(max_frequency_hz) || max_frequency_hz <= 0.0f)
@@ -261,27 +268,21 @@ float VisionProtocolGetFireFrequency(const VisionToGimbal *cmd, float max_freque
   }
   if (cmd->fire_rate_hz == 0U)
   {
-    // 上位机未指定射频时，按电控默认最大允许射频执行
     return max_frequency_hz;
   }
   float req = (float)cmd->fire_rate_hz;
   return (req < max_frequency_hz) ? req : max_frequency_hz;
 }
 
-/**
- * @brief 原子更新上行云台状态（遵循 FLU 世界系：yaw 左转为正，pitch 抬头为正）
- */
-void VisionProtocolUpdateGimbalState(uint8_t mode, const float q[4], float yaw,
-                                     float yaw_velocity, float pitch,
-                                     float pitch_velocity, float bullet_speed,
+void VisionProtocolUpdateGimbalState(uint8_t mode, const float q[4], float yaw, float yaw_velocity,
+                                     float pitch, float pitch_velocity, float bullet_speed,
                                      uint16_t bullet_count)
 {
   float q_norm[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-  if (q != NULL && isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) &&
-      isfinite(q[3]))
+  if (q != NULL && isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) && isfinite(q[3]))
   {
     float n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-    if (n2 > 1e-6f)
+    if (n2 > 1.0e-6f)
     {
       float inv_n = 1.0f / sqrtf(n2);
       q_norm[0] = q[0] * inv_n;
@@ -297,77 +298,72 @@ void VisionProtocolUpdateGimbalState(uint8_t mode, const float q[4], float yaw,
   float safe_pitch = isfinite(pitch) ? pitch : 0.0f;
   float safe_pitch_vel = isfinite(pitch_velocity) ? pitch_velocity : 0.0f;
 
-  uint32_t primask = BspEnterCritical();
-  g_gimbal_to_vision.head[0] = 'A';
-  g_gimbal_to_vision.head[1] = 'B';
-  g_gimbal_to_vision.mode = safe_mode;
-  memcpy(g_gimbal_to_vision.q, q_norm, sizeof(q_norm));
-  g_gimbal_to_vision.yaw = safe_yaw;
-  g_gimbal_to_vision.yaw_velocity = safe_yaw_vel;
-  g_gimbal_to_vision.pitch = safe_pitch;
-  g_gimbal_to_vision.pitch_velocity = safe_pitch_vel;
+  uint32_t saved = BspEnterCritical();
+  s_gimbal_to_vision.head[0] = 'A';
+  s_gimbal_to_vision.head[1] = 'B';
+  s_gimbal_to_vision.mode = safe_mode;
+  memcpy(s_gimbal_to_vision.q, q_norm, sizeof(q_norm));
+  s_gimbal_to_vision.yaw = safe_yaw;
+  s_gimbal_to_vision.yaw_velocity = safe_yaw_vel;
+  s_gimbal_to_vision.pitch = safe_pitch;
+  s_gimbal_to_vision.pitch_velocity = safe_pitch_vel;
   if (isfinite(bullet_speed) && bullet_speed > kVisionBulletSpeedMin &&
       bullet_speed < kVisionBulletSpeedMax)
   {
-    g_gimbal_to_vision.bullet_speed = bullet_speed;
+    s_gimbal_to_vision.bullet_speed = bullet_speed;
   }
-  else if (!isfinite(g_gimbal_to_vision.bullet_speed) ||
-           g_gimbal_to_vision.bullet_speed <= kVisionBulletSpeedMin ||
-           g_gimbal_to_vision.bullet_speed >= kVisionBulletSpeedMax)
+  else if (!isfinite(s_gimbal_to_vision.bullet_speed) ||
+           s_gimbal_to_vision.bullet_speed <= kVisionBulletSpeedMin ||
+           s_gimbal_to_vision.bullet_speed >= kVisionBulletSpeedMax)
   {
-    g_gimbal_to_vision.bullet_speed = kVisionDefaultBulletSpeed;
+    s_gimbal_to_vision.bullet_speed = kVisionDefaultBulletSpeed;
   }
-  g_gimbal_to_vision.bullet_count = bullet_count;
-  BspExitCritical(primask);
+  s_gimbal_to_vision.bullet_count = bullet_count;
+  BspExitCritical(saved);
 }
 
-/**
- * @brief 直接从 FLU 机体系 IMU 四元数与角速度更新上行状态（自动转为 pitch 抬头为正）
- * @param mode 视觉模式（0: 空闲, 1: 自瞄, 2: 小符, 3: 大符）
- * @param q_i2w IMU 机体到 FLU 世界系四元数 (w, x, y, z)
- * @param gyro_y_rad_s FLU Y 轴（左轴）角速度（rad/s），抬头为负，内部自动取反
- * @param gyro_z_rad_s FLU Z 轴（上轴）角速度（rad/s），左转为正
- * @param bullet_speed 弹速（m/s，非法/未发弹时保持上次有效值或默认 24.0）
- * @param bullet_count 累计发弹数
- */
-void VisionProtocolUpdateFromFluImu(uint8_t mode, Quaternion q_i2w,
-                                    float gyro_y_rad_s, float gyro_z_rad_s,
+void VisionProtocolUpdateFromFluImu(uint8_t mode, Quaternion q_i2w, const float gyro_flu_rad_s[3],
                                     float bullet_speed, uint16_t bullet_count)
 {
   float q_arr[4] = {q_i2w.w, q_i2w.x, q_i2w.y, q_i2w.z};
   Euler euler = QuaternionToEuler(q_i2w);
-  // FLU 下右手 ZYX 欧拉角绕 +Y(左轴) 旋转使枪口下压，故 pitch 抬头为正需取反
-  VisionProtocolUpdateGimbalState(mode, q_arr, euler.yaw, gyro_z_rad_s,
-                                  -euler.pitch, -gyro_y_rad_s, bullet_speed,
-                                  bullet_count);
+  float gyro_body[3] = {0.0f, 0.0f, 0.0f};
+  if (gyro_flu_rad_s != NULL)
+  {
+    gyro_body[0] = gyro_flu_rad_s[0];
+    gyro_body[1] = gyro_flu_rad_s[1];
+    gyro_body[2] = gyro_flu_rad_s[2];
+  }
+  EulerRate rates = BodyGyroToEulerRate(euler, gyro_body);
+  // FLU 下 ZYX 欧拉角绕 +Y（左轴）正向旋转使枪口下压，故 pitch 及 pitch_rate 抬头为正须取反
+  VisionProtocolUpdateGimbalState(mode, q_arr, euler.yaw, rates.yaw_rate, -euler.pitch,
+                                  -rates.pitch_rate, bullet_speed, bullet_count);
 }
 
-/**
- * @brief 通过配置的视觉串口发送云台状态
- */
 void VisionProtocolTransmitGimbalState(void)
 {
-  UART_HandleTypeDef *huart =
-      (s_vision_huart != NULL) ? s_vision_huart
-                               : g_app_communication_config.vision_huart;
-  if (huart == NULL)
+  if (s_vision_port == NULL)
   {
+    uint32_t saved = BspEnterCritical();
     s_vision_stats.tx_drop_count++;
+    BspExitCritical(saved);
     return;
   }
 
   uint8_t tx_buffer[sizeof(GimbalToVision)];
-  uint32_t primask = BspEnterCritical();
-  g_gimbal_to_vision.head[0] = 'A';
-  g_gimbal_to_vision.head[1] = 'B';
-  memcpy(tx_buffer, &g_gimbal_to_vision, sizeof(tx_buffer));
-  BspExitCritical(primask);
+  uint32_t saved = BspEnterCritical();
+  s_gimbal_to_vision.head[0] = 'A';
+  s_gimbal_to_vision.head[1] = 'B';
+  memcpy(tx_buffer, &s_gimbal_to_vision, sizeof(tx_buffer));
+  BspExitCritical(saved);
 
-  uint16_t crc16 =
-      GetCrc16(tx_buffer, (uint16_t)(sizeof(tx_buffer) - sizeof(uint16_t)));
+  uint16_t crc16 = GetCrc16(tx_buffer, (uint16_t)(sizeof(tx_buffer) - sizeof(uint16_t)));
   tx_buffer[sizeof(tx_buffer) - 2U] = (uint8_t)(crc16 & 0xFFU);
   tx_buffer[sizeof(tx_buffer) - 1U] = (uint8_t)(crc16 >> 8);
-  if (UartTransmitTry(huart, tx_buffer, sizeof(tx_buffer)))
+
+  bool sent = BspUartTransmitTry(s_vision_port, tx_buffer, (uint16_t)sizeof(tx_buffer));
+  saved = BspEnterCritical();
+  if (sent)
   {
     s_vision_stats.tx_frame_count++;
   }
@@ -375,19 +371,16 @@ void VisionProtocolTransmitGimbalState(void)
   {
     s_vision_stats.tx_drop_count++;
   }
+  BspExitCritical(saved);
 }
 
-/**
- * @brief 获取视觉通信链路诊断计数快照
- * @param out 输出统计结构体指针
- */
 void VisionProtocolGetStats(VisionProtocolStats *out)
 {
   if (out == NULL)
   {
     return;
   }
-  uint32_t primask = BspEnterCritical();
+  uint32_t saved = BspEnterCritical();
   *out = s_vision_stats;
-  BspExitCritical(primask);
+  BspExitCritical(saved);
 }

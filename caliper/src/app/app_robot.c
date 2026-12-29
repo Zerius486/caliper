@@ -1,98 +1,125 @@
-/**
- * @file app_robot.c
- * @brief 机器人具体业务层实现
- * @attention
- * 机器人业务逻辑、控制策略和任务接口在本文件中实现。
- * app_config.h/.c、app_protocol.h/.c 与本文件平级，配置参数和通信协议。
- * 框架暂不支持的业务功能在本文件中实现。
- * 如果后续需要复用，可以在提出Issue后，进行代码的重构和优化。
- */
-
-#include "app_task.h"
+#include "app_robot.h"
 
 #include "app_config.h"
+#include "app_referee.h"
+#include "app_task.h"
+#include "board_config.h"
+#include "bsp_critical.h"
+#include "bsp_fdcan.h"
 #include "bsp_iwdg.h"
+#include "bsp_spi.h"
+#include "bsp_time.h"
+#include "bsp_uart.h"
 #include "dev_peripheral.h"
-#include "stm32h7xx_hal.h"
 
-/**
- * @brief 初始化管理任务
- * @return 任务周期（ms）
- */
-uint32_t ManagerTaskInit(void)
+static volatile bool s_clear_estop_requested = false;
+
+void AppSupervisorRequestClearEstop(void)
 {
-  PeripheralManagerInit();
-  (void)BspIwdgInit(500U);
-  return g_app_task_config.manager_period_ms;
+  uint32_t saved = BspEnterCritical();
+  s_clear_estop_requested = true;
+  BspExitCritical(saved);
 }
 
-/**
- * @brief 执行管理任务
- */
-void ManagerTaskLoop(void)
+bool AppSupervisorIsEstopLatched(void)
 {
-  uint32_t now_tick = HAL_GetTick();
-  // 统一执行所有已登记外设的超时检测、重连探测与状态机流转
-  PeripheralManagerUpdateAll(now_tick);
+  return PeripheralManagerIsEmergencyStopped();
+}
 
-  // 关键外设安全联锁保护：若关键外设发生严重故障或离线超时，执行全局紧急停机并锁存
-  if (PeripheralManagerHasCriticalFault() ||
-      !PeripheralManagerIsAllCriticalOnline())
+void AppSupervisorResetState(void)
+{
+  uint32_t saved = BspEnterCritical();
+  s_clear_estop_requested = false;
+  BspExitCritical(saved);
+}
+
+uint32_t SupervisorTaskInit(void)
+{
+  PeripheralManagerInit();
+  (void)BspIwdgInit(g_app_task_config.iwdg_timeout_ms);
+  return g_app_task_config.supervisor_period_ms;
+}
+
+void SupervisorTaskLoop(void)
+{
+  uint32_t now_ms = BspGetTickMs();
+
+  // 1. 总线非阻塞错误恢复（FDCAN Bus-Off 100 ms 退避、UART/SPI DMA 重启）
+  BspFdcanServiceAll(now_ms);
+  BspUartServiceAll();
+  BspSpiServiceRecovery(&hspi2);
+
+  // 2. 统一驱动全部已登记外设超时看门狗与低频重连探测
+  PeripheralManagerUpdateAll(now_ms);
+
+  // 3. 真锁存关键外设安全联锁：触发后必须显式请求 AppSupervisorRequestClearEstop() 才可解除
+  bool critical_ok = !PeripheralManagerHasCriticalFault() && PeripheralManagerIsAllCriticalOnline();
+  if (!critical_ok)
   {
+    uint32_t saved = BspEnterCritical();
+    s_clear_estop_requested = false;
+    BspExitCritical(saved);
     PeripheralManagerEmergencyStopAll();
   }
   else
   {
-    PeripheralManagerClearEmergencyStop();
+    uint32_t saved = BspEnterCritical();
+    bool want_clear = s_clear_estop_requested;
+    s_clear_estop_requested = false;
+    BspExitCritical(saved);
+    if (want_clear)
+    {
+      PeripheralManagerClearEmergencyStop();
+    }
   }
 
-  BspIwdgFeed();
+  // 4. 心跳门控 IWDG 喂狗：任一活跃控制/通信任务死锁超时即停止喂狗，触发硬件复位
+  uint32_t hb_max = g_app_task_config.heartbeat_timeout_ms;
+  bool all_tasks_healthy = AppTaskIsHeartbeatHealthy(kAppTaskGimbal, now_ms, hb_max) &&
+                           AppTaskIsHeartbeatHealthy(kAppTaskChassis, now_ms, hb_max) &&
+                           AppTaskIsHeartbeatHealthy(kAppTaskShoot, now_ms, hb_max) &&
+                           AppTaskIsHeartbeatHealthy(kAppTaskComm, now_ms, hb_max);
+  if (all_tasks_healthy)
+  {
+    BspIwdgFeed();
+  }
 }
 
-/**
- * @brief 初始化云台任务
- * @return 任务周期（ms）
- */
 uint32_t GimbalTaskInit(void)
 {
   return g_app_task_config.gimbal_period_ms;
 }
 
-/**
- * @brief 执行云台任务
- */
 void GimbalTaskLoop(void)
 {
 }
 
-/**
- * @brief 初始化底盘任务
- * @return 任务周期（ms）
- */
 uint32_t ChassisTaskInit(void)
 {
   return g_app_task_config.chassis_period_ms;
 }
 
-/**
- * @brief 执行底盘任务
- */
 void ChassisTaskLoop(void)
 {
 }
 
-/**
- * @brief 初始化发射任务
- * @return 任务周期（ms）
- */
 uint32_t ShootTaskInit(void)
 {
   return g_app_task_config.shoot_period_ms;
 }
 
-/**
- * @brief 执行发射任务
- */
 void ShootTaskLoop(void)
 {
+}
+
+uint32_t CommTaskInit(void)
+{
+  return g_app_task_config.comm_max_wait_ms;
+}
+
+void CommTaskLoop(void)
+{
+  uint32_t now_ms = BspGetTickMs();
+  RefereeUpdate(&g_referee);
+  (void)RefereeServiceTx(&g_referee, now_ms);
 }

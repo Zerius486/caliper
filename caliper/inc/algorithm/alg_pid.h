@@ -1,60 +1,80 @@
+/**
+ * @file alg_pid.h
+ * @brief 并联 PID 控制器（直接积分 i_out 免 1kHz 除法、D 项低通、环绕角模式、饱和标志与无扰调参）
+ */
+
 #ifndef ALG_PID_H
 #define ALG_PID_H
-#include "stdbool.h"
-// PID控制器结构体
-typedef struct
+
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C"
 {
-  bool is_enabled;                      // PID使能标志
-  bool has_sample;                      // 是否已有历史采样
-  float kp;                             // 比例增益
-  float ki;                             // 积分增益
-  float kd;                             // 微分增益
-  float sampling_time;                  // 采样时间（s）
-  float inv_dt;                         // 采样时间倒数（1/s）
-  float reference;                      // 目标值
-  float feedback;                       // 反馈值
-  float error;                          // 当前误差
-  float error_sum;                      // 误差累计
-  float previous_error;                 // 上一次误差
-  float previous_reference;             // 上一次目标值
-  float previous_feedback;              // 上一次反馈值
-  float raw_output;                     // 限幅前输出值（死区后、output_max 限幅前）
-  float output;                         // 输出值
-  bool is_saturated;                    // 本拍输出是否被 output_max 限幅饱和
-  bool is_derivativeonfeedback_enabled; // 微分先行使能标志
-  bool is_feedforward_enabled;          // 前馈使能标志
-  float kff;                            // 前馈增益
-  bool is_antiwindup_enabled;           // 抗积分饱和使能标志
-  float output_max;                     // 最大输出
-  float integral_max;                   // 积分输出幅值上限（与 output 同量纲，不随 ki 漂移）
-  bool is_deadband_enabled;             // 死区使能标志
-  float deadband_threshold;             // 死区阈值
-  bool is_integralseparate_enabled;     // 积分分离使能标志
-  float integral_separate_threshold;    // 积分分离阈值
-} PidObject;
-// PID控制器配置结构体
-typedef struct
-{
-  float kp;                             // 比例增益
-  float ki;                             // 积分增益
-  float kd;                             // 微分增益
-  float sampling_time;                  // 采样时间（s）
-  float inv_dt;                         // 采样时间倒数（1/s）
-  bool is_derivativeonfeedback_enabled; // 微分先行使能标志
-  bool is_feedforward_enabled;          // 前馈使能标志
-  float kff;                            // 前馈增益
-  bool is_antiwindup_enabled;           // 抗积分饱和使能标志
-  float output_max;                     // 最大输出
-  float integral_max;                   // 积分输出幅值上限（与 output 同量纲，不随 ki 漂移）
-  bool is_deadband_enabled;             // 死区使能标志
-  float deadband_threshold;             // 死区阈值
-  bool is_integralseparate_enabled;     // 积分分离使能标志
-  float integral_separate_threshold;    // 积分分离阈值
-} PidConfig;
-void PidReset(PidObject *pid_object);
-void PidInit(PidObject *pid_object, PidConfig *pid_config);
-float PidCalculate(PidObject *pid_object, float reference, float feedback);
-bool PidSetGains(PidObject *pid_object, float kp, float ki, float kd);
-void PidTrackOutput(PidObject *pid_object, float output_difference,
-                    float tracking_rate);
+#endif
+
+  typedef struct
+  {
+    float kp;
+    float ki;
+    float kd;
+    float kff;
+    float sampling_time;               // 采样周期（s，> 0）
+    float output_max;                  // 输出对称限幅（> 0）
+    float integral_max;                // 积分输出幅值上限（与 output 同量纲，>= 0）
+    float d_lpf_alpha;                 // 微分项一阶低通系数 (0, 1]（0 或 1 表示不滤波）
+    float deadband_threshold;          // 输出死区阈值（>= 0）
+    float integral_separate_threshold; // 积分分离误差阈值（>= 0）
+    bool derivative_on_feedback;       // 微分先行（抑制设定值阶跃微分冲击）
+    bool integral_separate_enabled;    // 误差超阈值时暂停积分
+    bool angle_wrap_enabled;           // 连续环绕角模式（误差按 [-π, π) 折叠）
+  } PidConfig;
+
+  typedef struct
+  {
+    float kp;
+    float ki;
+    float kd;
+    float kff;
+    float sampling_time;
+    float inv_dt;
+    float output_max;
+    float integral_max;
+    float d_lpf_alpha;
+    float deadband_threshold;
+    float integral_separate_threshold;
+    bool derivative_on_feedback;
+    bool integral_separate_enabled;
+    bool angle_wrap_enabled;
+
+    float target;
+    float previous_target;
+    float feedback;
+    float previous_feedback;
+    float error;
+    float previous_error;
+    float last_d_error;
+    float p_out;
+    float i_out;
+    float d_out;
+    float ff_out;
+    float raw_output;
+    float output;
+    bool is_saturated;
+    bool is_first_run;
+    bool initialized;
+  } PidObject;
+
+  void PidConfigInit(PidConfig *cfg);
+  bool PidInit(PidObject *pid, const PidConfig *cfg);
+  void PidReset(PidObject *pid);
+  bool PidSetGains(PidObject *pid, float kp, float ki, float kd);
+  bool PidSetLimits(PidObject *pid, float output_max, float integral_max);
+  void PidTrackOutput(PidObject *pid, float output_delta);
+  float PidCalculate(PidObject *pid, float target, float feedback);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif // ALG_PID_H

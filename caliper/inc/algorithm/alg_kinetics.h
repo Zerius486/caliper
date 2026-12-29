@@ -1,52 +1,97 @@
+/**
+ * @file alg_kinetics.h
+ * @brief 全向/麦轮/舵轮正逆运动学、轮速退饱和、舵轮协调规划与三次余弦速度修正
+ */
+
 #ifndef ALG_KINETICS_H
 #define ALG_KINETICS_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
-#define kSqrt2 1.41421356237f
-#define kSteerWheelSpeedEpsilon 1e-4f
+#ifdef __cplusplus
+extern "C"
+{
+#endif
 
-// 轮序为左前、左后、右后、右前，x向前、y向左，omega逆时针为正
-// 麦轮采用X型辊子布置，轮速向前为正；全向轮正向依次为135°、-135°、-45°、45°
-// 底盘类型枚举
-typedef enum
-{
-  kSteerWheel = 0,
-  kMecanumWheel = 1,
-  kOmniWheel = 2
-} ChassisType;
-// 底盘速度结构体
-typedef struct
-{
-  float vx;    // x方向速度（m/s）
-  float vy;    // y方向速度（m/s）
-  float omega; // 旋转角速度（rad/s）
-} ChassisVelocity;
-// 底盘状态结构体
-typedef struct
-{
-  float wheel_speed[4]; // 四轮线速度（m/s），可为负值
-  float wheel_angle[4]; // 四轮转角（rad）
-} ChassisState;
-// 底盘参数结构体
-typedef struct
-{
-  float lx; // x方向半轮距（m）
-  float ly; // y方向半轮距（m）
-} ChassisParams;
-// 底盘结构体
-typedef struct
-{
-  ChassisType type;               // 底盘类型
-  ChassisVelocity velocity;       // 速度
-  ChassisState state;             // 状态
-  ChassisParams params;           // 车体参数
-  float wheel_angle_feedback[4]; // 舵轮实际转角（rad）
-  bool has_wheel_angle_feedback; // 已设置实际转角
-} Chassis;
-void ChassisInit(Chassis *chassis, ChassisType type);
-void ChassisSetVelocity(Chassis *chassis, float vx, float vy, float omega);
-void ChassisSetParams(Chassis *chassis, float lx, float ly);
-void ChassisSetWheelAngleFeedback(Chassis *chassis, const float angle[4]);
-void ChassisUpdateState(Chassis *chassis);
+  static const float kSteerWheelSpeedEpsilon = 1.0e-3f;
+
+  typedef enum
+  {
+    kOmniWheel = 0U,
+    kMecanumWheel = 1U,
+    kSteerWheel = 2U,
+  } ChassisType;
+
+  typedef struct
+  {
+    float vx;    // 车体前向速度（m/s）
+    float vy;    // 车体左向速度（m/s）
+    float omega; // 车体逆时针角速度（rad/s）
+  } ChassisVelocity;
+
+  typedef struct
+  {
+    float lx; // 前后半轮距（m，> 0）
+    float ly; // 左右半轮距（m，> 0）
+  } ChassisParams;
+
+  typedef struct
+  {
+    float wheel_speed[4]; // 左前 / 左后 / 右后 / 右前（m/s）
+    float wheel_angle[4]; // 舵轮目标转角（rad）
+  } ChassisState;
+
+  typedef struct
+  {
+    ChassisType type;
+    ChassisVelocity velocity;
+    ChassisParams params;
+    ChassisState state;
+    float wheel_angle_feedback[4];
+    bool has_wheel_angle_feedback;
+  } Chassis;
+
+  typedef struct
+  {
+    ChassisState wheels;
+    bool initialized;
+  } SteerSetpoint;
+
+  typedef struct
+  {
+    ChassisVelocity velocity;
+    float residual_rms;
+  } ChassisVelocityEstimate;
+
+  bool ChassisInit(Chassis *chassis, ChassisType type);
+  bool ChassisSetParams(Chassis *chassis, float lx, float ly);
+  bool ChassisSetVelocity(Chassis *chassis, float vx, float vy, float omega);
+  bool ChassisSetWheelAngleFeedback(Chassis *chassis, const float angle[4]);
+  void ChassisUpdateState(Chassis *chassis);
+
+  /**
+ * @brief 轮速等比退饱和：当 max(|wheel_speed[i]|) > max_wheel_speed 时等比缩减，保持运动方向
+ */
+  void ChassisDesaturate(ChassisState *state, float max_wheel_speed);
+
+  /**
+ * @brief 闭式加权最小二乘底盘正运动学（严格对角解析解，零矩阵栈开销）
+ * @param wheel_angle 仅舵轮使用，全向/麦轮可传 NULL
+ * @param gyro_weight 陀螺仪角速度权重（<= 0 表示仅用轮速）
+ */
+  bool ChassisEstimateVelocity(const Chassis *chassis, const float wheel_speed[4],
+                               const float wheel_angle[4], float gyro_omega, float gyro_weight,
+                               ChassisVelocityEstimate *estimate);
+
+  void SteerSetpointReset(SteerSetpoint *setpoint, const float wheel_angle[4]);
+  bool SteerSetpointUpdate(SteerSetpoint *setpoint, Chassis *chassis, float max_wheel_accel,
+                           float max_steer_rate, float switch_hysteresis, float dt);
+  bool SteerSpeedCorrect(const ChassisState *target, const float actual_angle[4], float angle_scale,
+                         float corrected_speed[4]);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif // ALG_KINETICS_H

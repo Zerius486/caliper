@@ -1,197 +1,254 @@
 #include "bsp_spi.h"
 
-#include <stdbool.h>
-#include <stdint.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "bsp_critical.h"
-#include "stm32h7xx_hal.h"
 
-// 纯原始 DMA 收发缓冲区结构体，单独放入 Non-Cacheable .dma_buffer (NOLOAD) 并按 32B 对齐
+enum
+{
+  kBspSpiMaxInstances = 2U,
+};
+
 typedef struct
 {
-  uint8_t rx[kSpiBufferSize] __attribute__((aligned(32)));
-  uint8_t tx[kSpiBufferSize] __attribute__((aligned(32)));
-} SpiDmaBuffer;
+  uint8_t rx_buf[kBspSpiMaxAsyncSize];
+  uint8_t tx_buf[kBspSpiMaxAsyncSize];
+} BspSpiDmaBuffers;
 
-// 控制元数据保留在 .bss（启动清零、可被 D-Cache 缓存，避免混入 NOLOAD 段）
-SpiObject g_spi_object[kSpiNbr] = {0};
-
-static SpiDmaBuffer s_spi_dma_buffers[kSpiNbr]
+static BspSpiDmaBuffers s_spi_dma_buffers[kBspSpiMaxInstances]
     __attribute__((section(".dma_buffer"), aligned(32)));
 
-static void SpiBindBuffers(uint8_t index)
+typedef struct
 {
-  g_spi_object[index].rx_buffer = s_spi_dma_buffers[index].rx;
-  g_spi_object[index].tx_buffer = s_spi_dma_buffers[index].tx;
-}
+  SPI_HandleTypeDef *hspi;
+  uint8_t *dma_rx;
+  uint8_t *dma_tx;
+  uint8_t *user_rx;
+  uint16_t transfer_len;
+  BspGpioPin active_cs;
+  BspSpiDoneCallback done_cb;
+  void *done_ctx;
+  volatile bool async_busy;
+  volatile bool recovery_needed;
+  bool initialized;
+} BspSpiObject;
 
-/**
- * @brief 获取已绑定SPI句柄的对象实例索引
- * @param hspi SPI句柄
- * @return SPI对象实例索引，0xFF表示未找到或无效
- */
-static uint8_t SpiIndex(SPI_HandleTypeDef *hspi)
-{
-  if (hspi == NULL)
-  {
-    return 0xFFU;
-  }
-  for (uint8_t i = 0U; i < (uint8_t)kSpiNbr; ++i)
-  {
-    if (g_spi_object[i].hspi == hspi)
-    {
-      return i;
-    }
-  }
-  return 0xFFU;
-}
+static BspSpiObject s_spi_objects[kBspSpiMaxInstances] = {0};
 
-static uint8_t SpiFindOrAllocIndex(SPI_HandleTypeDef *hspi)
+static BspSpiObject *BspSpiFind(const SPI_HandleTypeDef *hspi)
 {
   if (hspi == NULL)
   {
-    return 0xFFU;
+    return NULL;
   }
-  uint32_t primask = BspEnterCritical();
-  uint8_t empty_index = 0xFFU;
-  for (uint8_t i = 0U; i < (uint8_t)kSpiNbr; ++i)
+  for (uint32_t i = 0U; i < (uint32_t)kBspSpiMaxInstances; ++i)
   {
-    if (g_spi_object[i].hspi == hspi)
+    if (s_spi_objects[i].initialized && s_spi_objects[i].hspi == hspi)
     {
-      BspExitCritical(primask);
-      return i;
-    }
-    if (empty_index == 0xFFU && g_spi_object[i].hspi == NULL)
-    {
-      empty_index = i;
+      return &s_spi_objects[i];
     }
   }
-  if (empty_index != 0xFFU)
-  {
-    g_spi_object[empty_index].hspi = hspi;
-    SpiBindBuffers(empty_index);
-  }
-  BspExitCritical(primask);
-  return empty_index;
+  return NULL;
 }
 
-/**
- * @brief 初始化SPI
- * @param hspi SPI句柄
- * @param callback 接收回调函数指针
- */
-void SpiInit(SPI_HandleTypeDef *hspi, SpiRxCallback callback)
+static void BspSpiCsSelect(BspGpioPin cs)
 {
-  uint32_t index = SpiFindOrAllocIndex(hspi);
-  if (index == 0xFFU)
+  if (cs.port != NULL)
+  {
+    HAL_GPIO_WritePin(cs.port, cs.pin, GPIO_PIN_RESET);
+  }
+}
+
+static void BspSpiCsDeselect(BspGpioPin cs)
+{
+  if (cs.port != NULL)
+  {
+    HAL_GPIO_WritePin(cs.port, cs.pin, GPIO_PIN_SET);
+  }
+}
+
+bool BspSpiInit(SPI_HandleTypeDef *hspi)
+{
+  if (hspi == NULL)
+  {
+    return false;
+  }
+
+  uint32_t saved = BspEnterCritical();
+  for (uint32_t i = 0U; i < (uint32_t)kBspSpiMaxInstances; ++i)
+  {
+    if (s_spi_objects[i].initialized && s_spi_objects[i].hspi == hspi)
+    {
+      BspExitCritical(saved);
+      return true;
+    }
+  }
+  for (uint32_t i = 0U; i < (uint32_t)kBspSpiMaxInstances; ++i)
+  {
+    if (!s_spi_objects[i].initialized)
+    {
+      memset(&s_spi_objects[i], 0, sizeof(s_spi_objects[i]));
+      s_spi_objects[i].hspi = hspi;
+      s_spi_objects[i].dma_rx = s_spi_dma_buffers[i].rx_buf;
+      s_spi_objects[i].dma_tx = s_spi_dma_buffers[i].tx_buf;
+      s_spi_objects[i].initialized = true;
+      BspExitCritical(saved);
+      return true;
+    }
+  }
+  BspExitCritical(saved);
+  return false;
+}
+
+bool BspSpiTransferBlocking(SPI_HandleTypeDef *hspi, BspGpioPin cs, const uint8_t *tx, uint8_t *rx,
+                            uint16_t len, uint32_t timeout_ms)
+{
+  if (hspi == NULL || tx == NULL || rx == NULL || len == 0U)
+  {
+    return false;
+  }
+
+  BspSpiObject *obj = BspSpiFind(hspi);
+  if (obj != NULL && (obj->async_busy || obj->recovery_needed))
+  {
+    return false;
+  }
+
+  BspSpiCsSelect(cs);
+  HAL_StatusTypeDef st =
+      HAL_SPI_TransmitReceive(hspi, (uint8_t *)(uintptr_t)tx, rx, len, timeout_ms);
+  BspSpiCsDeselect(cs);
+  return st == HAL_OK;
+}
+
+bool BspSpiTransferAsync(SPI_HandleTypeDef *hspi, BspGpioPin cs, const uint8_t *tx, uint8_t *rx,
+                         uint16_t len, BspSpiDoneCallback done_cb, void *ctx)
+{
+  if (hspi == NULL || len == 0U || len > (uint16_t)kBspSpiMaxAsyncSize)
+  {
+    return false;
+  }
+
+  BspSpiObject *obj = BspSpiFind(hspi);
+  if (obj == NULL)
+  {
+    if (!BspSpiInit(hspi))
+    {
+      return false;
+    }
+    obj = BspSpiFind(hspi);
+  }
+  if (obj == NULL)
+  {
+    return false;
+  }
+
+  uint32_t saved = BspEnterCritical();
+  if (obj->async_busy || obj->recovery_needed || hspi->State != HAL_SPI_STATE_READY)
+  {
+    BspExitCritical(saved);
+    return false;
+  }
+  obj->async_busy = true;
+  obj->active_cs = cs;
+  obj->user_rx = rx;
+  obj->transfer_len = len;
+  obj->done_cb = done_cb;
+  obj->done_ctx = ctx;
+  BspExitCritical(saved);
+
+  if (tx != NULL)
+  {
+    memcpy(obj->dma_tx, tx, len);
+  }
+  else
+  {
+    memset(obj->dma_tx, 0xFF, len);
+  }
+
+  BspSpiCsSelect(cs);
+  HAL_StatusTypeDef st = HAL_SPI_TransmitReceive_DMA(hspi, obj->dma_tx, obj->dma_rx, len);
+  if (st != HAL_OK)
+  {
+    BspSpiCsDeselect(cs);
+    saved = BspEnterCritical();
+    obj->async_busy = false;
+    obj->done_cb = NULL;
+    obj->done_ctx = NULL;
+    BspExitCritical(saved);
+    return false;
+  }
+  return true;
+}
+
+bool BspSpiIsBusy(const SPI_HandleTypeDef *hspi)
+{
+  const BspSpiObject *obj = BspSpiFind(hspi);
+  return (obj != NULL) && obj->async_busy;
+}
+
+void BspSpiServiceRecovery(SPI_HandleTypeDef *hspi)
+{
+  BspSpiObject *obj = BspSpiFind(hspi);
+  if (obj == NULL || !obj->recovery_needed)
   {
     return;
   }
-
-  SpiBindBuffers((uint8_t)index);
-  g_spi_object[index].hspi = hspi;
-  g_spi_object[index].rx_buffer_user = NULL;
-  g_spi_object[index].transfer_length = 0;
-  g_spi_object[index].callback = callback;
+  (void)HAL_SPI_Abort(hspi);
+  BspSpiCsDeselect(obj->active_cs);
+  uint32_t saved = BspEnterCritical();
+  obj->async_busy = false;
+  obj->recovery_needed = false;
+  BspExitCritical(saved);
 }
 
-/**
- * @brief SPI同时发送和接收数据
- * @param hspi SPI句柄
- * @param tx_data 发送数据指针
- * @param rx_data 接收数据指针 (可以为NULL，如果不需要接收)
- * @param length 数据长度
- */
-void SpiTransmitReceive(SPI_HandleTypeDef *hspi, uint8_t *tx_data,
-                        uint8_t *rx_data, uint16_t length)
-{
-  uint32_t index = SpiFindOrAllocIndex(hspi);
-  if (index == 0xFFU || tx_data == NULL || length == 0U ||
-      length > kSpiBufferSize || g_spi_object[index].tx_buffer == NULL ||
-      g_spi_object[index].rx_buffer == NULL)
-  {
-    return;
-  }
-
-  uint32_t primask = BspEnterCritical();
-  if (hspi->State != HAL_SPI_STATE_READY)
-  {
-    BspExitCritical(primask);
-    return;
-  }
-
-  memcpy(g_spi_object[index].tx_buffer, tx_data, length);
-  __DMB();
-  g_spi_object[index].rx_buffer_user = rx_data;
-  g_spi_object[index].transfer_length = length;
-  if (HAL_SPI_TransmitReceive_DMA(hspi, g_spi_object[index].tx_buffer,
-                                  g_spi_object[index].rx_buffer,
-                                  length) != HAL_OK)
-  {
-    g_spi_object[index].rx_buffer_user = NULL;
-    g_spi_object[index].transfer_length = 0;
-  }
-  BspExitCritical(primask);
-}
-
-HAL_StatusTypeDef SpiTransmitReceiveBlocking(SPI_HandleTypeDef *hspi,
-                                             uint8_t *tx_data, uint8_t *rx_data,
-                                             uint16_t length, uint32_t timeout)
-{
-  if (hspi == NULL || tx_data == NULL || rx_data == NULL || length == 0U ||
-      length > kSpiBufferSize)
-  {
-    return HAL_ERROR;
-  }
-
-  return HAL_SPI_TransmitReceive(hspi, tx_data, rx_data, length, timeout);
-}
-
-/**
- * @brief HAL库 SPI传输完成回调函数
- * @param hspi SPI句柄
- */
 void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
 {
-  uint32_t index = SpiIndex(hspi);
-  if (index == 0xFFU)
+  BspSpiObject *obj = BspSpiFind(hspi);
+  if (obj == NULL)
   {
     return;
   }
 
-  uint16_t transfer_length = g_spi_object[index].transfer_length;
-  uint8_t *rx_buffer_user = g_spi_object[index].rx_buffer_user;
-  uint8_t *rx_buffer = g_spi_object[index].rx_buffer;
-  SpiRxCallback callback = g_spi_object[index].callback;
-  if (rx_buffer_user != NULL && rx_buffer != NULL && transfer_length > 0U)
+  BspSpiCsDeselect(obj->active_cs);
+  if (obj->user_rx != NULL && obj->transfer_len > 0U)
   {
-    memcpy(rx_buffer_user, rx_buffer, transfer_length);
+    memcpy(obj->user_rx, obj->dma_rx, obj->transfer_len);
   }
 
-  // 在调用用户回调前清空状态，避免回调内链式发起下一次 DMA 传输后被覆盖
-  g_spi_object[index].rx_buffer_user = NULL;
-  g_spi_object[index].transfer_length = 0;
+  BspSpiDoneCallback cb = obj->done_cb;
+  void *ctx = obj->done_ctx;
+  obj->done_cb = NULL;
+  obj->done_ctx = NULL;
+  obj->async_busy = false;
 
-  if (callback != NULL && rx_buffer != NULL)
+  if (cb != NULL)
   {
-    callback(rx_buffer, transfer_length);
+    cb(true, ctx);
   }
 }
 
-/**
- * @brief HAL库 SPI错误回调函数
- * @param hspi SPI句柄
- */
 void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)
 {
-  uint32_t index = SpiIndex(hspi);
-  if (index == 0xFFU)
+  BspSpiObject *obj = BspSpiFind(hspi);
+  if (obj == NULL)
   {
     return;
   }
 
-  g_spi_object[index].rx_buffer_user = NULL;
-  g_spi_object[index].transfer_length = 0;
-  (void)HAL_SPI_Abort(hspi);
+  // 立即拉高 CS 防止从机总线卡死；严禁在 ISR 内调阻塞 HAL_SPI_Abort
+  BspSpiCsDeselect(obj->active_cs);
+  obj->recovery_needed = true;
+
+  BspSpiDoneCallback cb = obj->done_cb;
+  void *ctx = obj->done_ctx;
+  obj->done_cb = NULL;
+  obj->done_ctx = NULL;
+  obj->async_busy = false;
+
+  if (cb != NULL)
+  {
+    cb(false, ctx);
+  }
 }

@@ -1,3 +1,8 @@
+/**
+ * @file bsp_spi.h
+ * @brief CS 感知 SPI 总线封装（支持启动阻塞读写与运行期异步 DMA 事务，ISR 无阻塞 Abort）
+ */
+
 #ifndef BSP_SPI_H
 #define BSP_SPI_H
 
@@ -6,34 +11,61 @@
 
 #include "stm32h7xx_hal.h"
 
-// SPI缓冲区大小和外设数量
-enum
+#ifdef __cplusplus
+extern "C"
 {
-  kSpiBufferSize = 64,
-  kSpiNbr = 1,
-};
+#endif
 
-// SPI接收回调函数指针
-typedef void (*SpiRxCallback)(uint8_t *rx_buffer, uint16_t rx_length);
+  enum
+  {
+    kBspSpiMaxAsyncSize = 64U,
+  };
 
-// SPI对象控制元数据结构体（存放于 .bss，DMA 原始收发缓冲独立置于 .dma_buffer）
-typedef struct
-{
-  uint8_t *rx_buffer;       // 指向 .dma_buffer 接收缓冲区（32B 对齐）
-  uint8_t *tx_buffer;       // 指向 .dma_buffer 发送缓冲区（32B 对齐）
-  SPI_HandleTypeDef *hspi;  // SPI句柄
-  uint8_t *rx_buffer_user;  // 用户接收缓冲区
-  uint16_t transfer_length; // 当前传输长度
-  SpiRxCallback callback;   // 接收回调函数指针
-} SpiObject;
+  /**
+ * @brief GPIO 片选引脚描述
+ */
+  typedef struct
+  {
+    GPIO_TypeDef *port;
+    uint16_t pin;
+  } BspGpioPin;
 
-extern SpiObject g_spi_object[kSpiNbr];
+  /**
+ * @brief SPI 异步 DMA 事务完成回调（在自动拉高 CS 并拷出 RX 后触发）
+ */
+  typedef void (*BspSpiDoneCallback)(bool ok, void *ctx);
 
-void SpiInit(SPI_HandleTypeDef *hspi, SpiRxCallback callback);
-void SpiTransmitReceive(SPI_HandleTypeDef *hspi, uint8_t *tx_data,
-                        uint8_t *rx_data, uint16_t length);
-HAL_StatusTypeDef SpiTransmitReceiveBlocking(SPI_HandleTypeDef *hspi,
-                                             uint8_t *tx_data, uint8_t *rx_data,
-                                             uint16_t length, uint32_t timeout);
+  /**
+ * @brief 注册并初始化 SPI 总线对象
+ */
+  bool BspSpiInit(SPI_HandleTypeDef *hspi);
+
+  /**
+ * @brief 阻塞全双工传输（自动管理 CS 拉低/拉高，适合上电寄存器自检与标定）
+ */
+  bool BspSpiTransferBlocking(SPI_HandleTypeDef *hspi, BspGpioPin cs, const uint8_t *tx,
+                              uint8_t *rx, uint16_t len, uint32_t timeout_ms);
+
+  /**
+ * @brief 异步 DMA 全双工传输（自动拉低 CS，完成或出错时拉高 CS 并回调 done_cb）
+ * @note 内部经 32 B 对齐的非缓存 .dma_buffer 中转，tx/rx 可位于任意内存区（含 DTCM/栈外静区）。
+ *       rx 指针须在 done_cb 触发前保持有效（传 NULL 表示忽略接收数据）。
+ */
+  bool BspSpiTransferAsync(SPI_HandleTypeDef *hspi, BspGpioPin cs, const uint8_t *tx, uint8_t *rx,
+                           uint16_t len, BspSpiDoneCallback done_cb, void *ctx);
+
+  /**
+ * @brief 查询 SPI 总线当前是否有未完成异步 DMA 事务
+ */
+  bool BspSpiIsBusy(const SPI_HandleTypeDef *hspi);
+
+  /**
+ * @brief 在任务上下文中执行 SPI 错误恢复（替代 ISR 内阻塞 HAL_SPI_Abort）
+ */
+  void BspSpiServiceRecovery(SPI_HandleTypeDef *hspi);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // BSP_SPI_H

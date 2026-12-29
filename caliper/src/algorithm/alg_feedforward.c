@@ -6,79 +6,54 @@
 
 #include "alg_conversion.h"
 
-static const float kFeedforwardDefaultCoulombSmoothOmega = 0.1f;
-static const float kFeedforwardTwoPi = 6.28318530717958647692f;
-
-static float FeedforwardSanitize(float value)
+static float SanitizeOrZero(float v)
 {
-  return isfinite(value) ? value : 0.0f;
+  return isfinite(v) ? v : 0.0f;
 }
 
-static float FeedforwardSymmetricClamp(float value, float limit)
+void GimbalFeedforwardConfigInit(GimbalFeedforwardConfig *cfg)
 {
-  if (!isfinite(value))
-  {
-    return 0.0f;
-  }
-  if (isfinite(limit) && limit > 0.0f)
-  {
-    return MathClamp(value, -limit, limit);
-  }
-  return value;
-}
-
-/**
- * @brief 初始化云台双级前馈控制器
- * @param ff 前馈对象指针
- * @param config 前馈配置指针，传 NULL 时保持全零关闭态
- */
-void GimbalFeedforwardInit(GimbalFeedforward *ff,
-                           const GimbalFeedforwardConfig *config)
-{
-  if (ff == NULL)
+  if (cfg == NULL)
   {
     return;
   }
-
-  memset(ff, 0, sizeof(*ff));
-  if (config != NULL)
-  {
-    ff->config = *config;
-    ff->config.kv_vel = FeedforwardSanitize(ff->config.kv_vel);
-    ff->config.ka_acc = FeedforwardSanitize(ff->config.ka_acc);
-    ff->config.kv_viscous = FeedforwardSanitize(ff->config.kv_viscous);
-    ff->config.kc_coulomb = FeedforwardSanitize(ff->config.kc_coulomb);
-    ff->config.coulomb_smooth_omega =
-        (isfinite(ff->config.coulomb_smooth_omega) &&
-         ff->config.coulomb_smooth_omega > 0.0f)
-            ? ff->config.coulomb_smooth_omega
-            : kFeedforwardDefaultCoulombSmoothOmega;
-    ff->config.kg_gravity = FeedforwardSanitize(ff->config.kg_gravity);
-    ff->config.gravity_zero_angle =
-        FeedforwardSanitize(ff->config.gravity_zero_angle);
-    ff->config.omega_ff_limit =
-        (isfinite(ff->config.omega_ff_limit) && ff->config.omega_ff_limit > 0.0f)
-            ? ff->config.omega_ff_limit
-            : 0.0f;
-    ff->config.acc_ff_limit =
-        (isfinite(ff->config.acc_ff_limit) && ff->config.acc_ff_limit > 0.0f)
-            ? ff->config.acc_ff_limit
-            : 0.0f;
-    ff->config.output_ff_limit = (isfinite(ff->config.output_ff_limit) &&
-                                  ff->config.output_ff_limit > 0.0f)
-                                     ? ff->config.output_ff_limit
-                                     : 0.0f;
-    ff->config.lpf_cutoff_hz =
-        (isfinite(ff->config.lpf_cutoff_hz) && ff->config.lpf_cutoff_hz > 0.0f)
-            ? ff->config.lpf_cutoff_hz
-            : 0.0f;
-  }
+  memset(cfg, 0, sizeof(*cfg));
+  cfg->coulomb_smooth_omega = 0.1f;
 }
 
-/**
- * @brief 复位前馈内部低通滤波状态与输出（用于模式切换或视觉断联）
- * @param ff 前馈对象指针
- */
+bool GimbalFeedforwardInit(GimbalFeedforward *ff, const GimbalFeedforwardConfig *config)
+{
+  if (ff == NULL || config == NULL)
+  {
+    return false;
+  }
+  memset(ff, 0, sizeof(*ff));
+  ff->config = *config;
+  ff->config.kv_vel = SanitizeOrZero(config->kv_vel);
+  ff->config.ka_acc = SanitizeOrZero(config->ka_acc);
+  ff->config.kv_viscous = SanitizeOrZero(config->kv_viscous);
+  ff->config.kc_coulomb = SanitizeOrZero(config->kc_coulomb);
+  ff->config.coulomb_smooth_omega =
+      (isfinite(config->coulomb_smooth_omega) && config->coulomb_smooth_omega > 0.0f)
+          ? config->coulomb_smooth_omega
+          : 0.1f;
+  ff->config.kg_gravity = SanitizeOrZero(config->kg_gravity);
+  ff->config.gravity_zero_angle = SanitizeOrZero(config->gravity_zero_angle);
+  ff->config.omega_ff_limit = (isfinite(config->omega_ff_limit) && config->omega_ff_limit > 0.0f)
+                                  ? config->omega_ff_limit
+                                  : 0.0f;
+  ff->config.acc_ff_limit =
+      (isfinite(config->acc_ff_limit) && config->acc_ff_limit > 0.0f) ? config->acc_ff_limit : 0.0f;
+  ff->config.output_ff_limit = (isfinite(config->output_ff_limit) && config->output_ff_limit > 0.0f)
+                                   ? config->output_ff_limit
+                                   : 0.0f;
+  ff->config.lpf_cutoff_hz = (isfinite(config->lpf_cutoff_hz) && config->lpf_cutoff_hz > 0.0f)
+                                 ? config->lpf_cutoff_hz
+                                 : 0.0f;
+  ff->initialized = true;
+  return true;
+}
+
 void GimbalFeedforwardReset(GimbalFeedforward *ff)
 {
   if (ff == NULL)
@@ -87,132 +62,121 @@ void GimbalFeedforwardReset(GimbalFeedforward *ff)
   }
   ff->omega_filtered = 0.0f;
   ff->accel_filtered = 0.0f;
-  ff->last_output.omega_ff = 0.0f;
-  ff->last_output.accel_ff = 0.0f;
-  ff->last_output.dist_ff = 0.0f;
-  ff->last_output.output_ff = 0.0f;
+  memset(&ff->last_output, 0, sizeof(ff->last_output));
 }
 
-/**
- * @brief 运行期动态切换前馈总开关（关闭时自动清空滤波状态实现无冲击切换）
- * @param ff 前馈对象指针
- * @param enabled true 开启; false 关闭
- */
 void GimbalFeedforwardSetEnabled(GimbalFeedforward *ff, bool enabled)
 {
   if (ff == NULL)
   {
     return;
   }
+  ff->config.enabled = enabled;
   if (!enabled)
   {
     GimbalFeedforwardReset(ff);
   }
-  ff->config.enabled = enabled;
 }
 
-/**
- * @brief 从系统辨识模型导入动力学前馈参数
- * @param ff 前馈对象指针
- * @param model 已辨识的电流坐标机械模型（SysidModel）
- * @param torque_constant 转矩常数 Kt（Nm/A）；<=0 时直接输出电流域参数（适用 GM6020），
- *                        >0 时乘以 Kt 换算为力矩域参数（适用 DM MIT 力矩模式）
- * @return true 导入成功; false 参数无效或模型未就绪
- */
-bool GimbalFeedforwardLoadSysidModel(GimbalFeedforward *ff,
-                                     const SysidModel *model,
+bool GimbalFeedforwardLoadSysidModel(GimbalFeedforward *ff, const SysidModel *model,
                                      float torque_constant)
 {
-  if (ff == NULL || model == NULL || model->status != kSysidModelReady ||
-      !isfinite(model->inertia) || !isfinite(model->viscous) ||
-      !isfinite(model->friction) || !isfinite(torque_constant))
+  if (ff == NULL || !ff->initialized || model == NULL || !isfinite(torque_constant) ||
+      !(torque_constant > 0.0f) || !isfinite(model->inertia) || model->inertia <= 0.0f ||
+      !isfinite(model->viscous) || model->viscous < 0.0f || !isfinite(model->friction) ||
+      model->friction < 0.0f)
   {
     return false;
   }
 
-  float scale = (torque_constant > 0.0f) ? torque_constant : 1.0f;
-  ff->config.ka_acc = fmaxf(model->inertia, 0.0f) * scale;
-  ff->config.kv_viscous = fmaxf(model->viscous, 0.0f) * scale;
-  ff->config.kc_coulomb = fmaxf(model->friction, 0.0f) * scale;
+  ff->config.ka_acc = model->inertia * torque_constant;
+  ff->config.kv_viscous = model->viscous * torque_constant;
+  ff->config.kc_coulomb = model->friction * torque_constant;
+
   if (isfinite(model->gravity_amplitude) && model->gravity_amplitude > 0.0f &&
       isfinite(model->gravity_zero_angle))
   {
-    ff->config.kg_gravity = model->gravity_amplitude * scale;
+    ff->config.kg_gravity = model->gravity_amplitude * torque_constant;
     ff->config.gravity_zero_angle = model->gravity_zero_angle;
+  }
+  else
+  {
+    // 加载无重力辨识模型时显式清零旧重力幅值，避免残留污染
+    ff->config.kg_gravity = 0.0f;
+    ff->config.gravity_zero_angle = 0.0f;
   }
   return true;
 }
 
-/**
- * @brief 计算云台双级前馈输出（速度前馈 + 动力学/重力前馈）
- * @param ff 前馈对象指针
- * @param target_omega 上位机期望角速度（rad/s）
- * @param target_accel 上位机期望角加速度（rad/s^2）
- * @param current_angle 当前云台角度（rad，用于 Pitch 重力前馈）
- * @param dt 控制周期（s）
- * @return 双级前馈输出结构体，关闭或输入无效时输出 0
- */
-GimbalFeedforwardOutput GimbalFeedforwardCalculate(GimbalFeedforward *ff,
-                                                   float target_omega,
-                                                   float target_accel,
-                                                   float current_angle,
+GimbalFeedforwardOutput GimbalFeedforwardCalculate(GimbalFeedforward *ff, float target_omega,
+                                                   float target_accel, float current_angle,
                                                    float dt)
 {
   GimbalFeedforwardOutput out = {0.0f, 0.0f, 0.0f, 0.0f};
-  if (ff == NULL || !ff->config.enabled)
+  if (ff == NULL || !ff->initialized || !ff->config.enabled || !isfinite(dt) || !(dt > 0.0f) ||
+      !isfinite(target_omega) || !isfinite(target_accel) || !isfinite(current_angle))
   {
+    if (ff != NULL)
+    {
+      ff->last_output = out;
+    }
     return out;
   }
 
-  float omega_in =
-      FeedforwardSymmetricClamp(target_omega, ff->config.omega_ff_limit);
-  float accel_in =
-      FeedforwardSymmetricClamp(target_accel, ff->config.acc_ff_limit);
+  if (ff->config.acc_ff_limit > 0.0f)
+  {
+    target_accel = MathClamp(target_accel, -ff->config.acc_ff_limit, ff->config.acc_ff_limit);
+  }
 
-  if (ff->config.lpf_cutoff_hz > 0.0f && isfinite(dt) && dt > 0.0f)
+  float alpha = 1.0f;
+  if (ff->config.lpf_cutoff_hz > 0.0f)
   {
-    float rc_omega = kFeedforwardTwoPi * ff->config.lpf_cutoff_hz * dt;
-    float alpha = rc_omega / (1.0f + rc_omega);
-    ff->omega_filtered += alpha * (omega_in - ff->omega_filtered);
-    ff->accel_filtered += alpha * (accel_in - ff->accel_filtered);
+    float tau = 1.0f / (ALG_TWO_PI_F * ff->config.lpf_cutoff_hz);
+    alpha = dt / (tau + dt);
   }
-  else
-  {
-    ff->omega_filtered = omega_in;
-    ff->accel_filtered = accel_in;
-  }
+  ff->omega_filtered += alpha * (target_omega - ff->omega_filtered);
+  ff->accel_filtered += alpha * (target_accel - ff->accel_filtered);
 
   if (ff->config.enable_velocity_ff)
   {
-    out.omega_ff = FeedforwardSymmetricClamp(
-        ff->config.kv_vel * ff->omega_filtered, ff->config.omega_ff_limit);
+    float w_ff = ff->config.kv_vel * ff->omega_filtered;
+    if (ff->config.omega_ff_limit > 0.0f)
+    {
+      w_ff = MathClamp(w_ff, -ff->config.omega_ff_limit, ff->config.omega_ff_limit);
+    }
+    out.omega_ff = w_ff;
   }
 
   float accel_ff = 0.0f;
   float dist_ff = 0.0f;
+
   if (ff->config.enable_dynamic_ff)
   {
-    float smooth = (ff->config.coulomb_smooth_omega > 0.0f)
-                       ? ff->config.coulomb_smooth_omega
-                       : kFeedforwardDefaultCoulombSmoothOmega;
-    float coulomb_term =
-        ff->config.kc_coulomb * tanhf(ff->omega_filtered / smooth);
     accel_ff = ff->config.ka_acc * ff->accel_filtered;
-    dist_ff += ff->config.kv_viscous * ff->omega_filtered + coulomb_term;
+    // 用 x / sqrt(1 + x^2)（硬件单指令 VSQRT.F32）替代慢速 tanhf 平滑符号函数
+    float x = ff->omega_filtered / ff->config.coulomb_smooth_omega;
+    float smooth_sign = x / sqrtf(1.0f + x * x);
+    dist_ff += ff->config.kv_viscous * ff->omega_filtered + ff->config.kc_coulomb * smooth_sign;
   }
 
-  if (ff->config.enable_gravity_ff && isfinite(current_angle))
+  if (ff->config.enable_gravity_ff)
   {
-    dist_ff += ff->config.kg_gravity *
-               cosf(current_angle + ff->config.gravity_zero_angle);
+    dist_ff += ff->config.kg_gravity * cosf(current_angle + ff->config.gravity_zero_angle);
   }
 
-  out.accel_ff =
-      FeedforwardSymmetricClamp(accel_ff, ff->config.output_ff_limit);
-  out.dist_ff =
-      FeedforwardSymmetricClamp(dist_ff, ff->config.output_ff_limit);
-  out.output_ff = FeedforwardSymmetricClamp(accel_ff + dist_ff,
-                                            ff->config.output_ff_limit);
+  float total = accel_ff + dist_ff;
+  if (ff->config.output_ff_limit > 0.0f && fabsf(total) > ff->config.output_ff_limit)
+  {
+    // 联合等比缩放，保证 out.accel_ff + out.dist_ff == out.output_ff 严格一致
+    float scale = ff->config.output_ff_limit / fabsf(total);
+    accel_ff *= scale;
+    dist_ff *= scale;
+    total = accel_ff + dist_ff;
+  }
+
+  out.accel_ff = accel_ff;
+  out.dist_ff = dist_ff;
+  out.output_ff = total;
   ff->last_output = out;
   return out;
 }

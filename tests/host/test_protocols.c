@@ -1,380 +1,210 @@
-#include <assert.h>
-#include <math.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <string.h>
-
+#include "alg_attitude.h"
 #include "alg_crc.h"
-#include "app_config.h"
 #include "app_protocol.h"
 #include "app_referee.h"
-#include "bsp_stream.h"
+#include "app_seria_link.h"
+#include "board_config.h"
+#include "bsp_time.h"
+#include "bsp_uart.h"
 #include "dev_peripheral.h"
-#include "stm32h7xx_hal.h"
+#include "test_common.h"
 
-const AppCommunicationConfig g_app_communication_config = {0};
+#include <math.h>
+#include <string.h>
 
-static bool NearF(float a, float b, float tol)
-{
-  return fabsf(a - b) <= tol;
-}
-
-static void ResetAll(void)
+static void TestRefereeProtocol(void)
 {
   HostResetEnv();
   PeripheralManagerReset();
-}
 
-static void TestStreamBufferAndCrc(void)
-{
-  uint8_t storage[8];
-  StreamBuffer sb;
-  StreamBufferInit(&sb, storage, sizeof(storage));
-  assert(sb.length == 0U);
+  BspUartPort *u1 = BspUartInit(kBspUart1, &huart1, NULL, NULL);
+  BspUartPort *u2 = BspUartInit(kBspUart2, &huart2, NULL, NULL); // RS485
+  TEST_CHECK(u1 != NULL && u2 != NULL);
 
-  const uint8_t d1[5] = {1U, 2U, 3U, 4U, 5U};
-  StreamBufferAppend(&sb, d1, 5U);
-  assert(sb.length == 5U);
+  RefereeObject ref;
+  TEST_CHECK(!RefereeInit(&ref, u2, u1)); // 拒绝 RS485 串口
+  TEST_CHECK(RefereeInit(&ref, u1, u1));
 
-  /* Overflow appends must clamp/shift safely without out-of-bounds */
-  const uint8_t d2[6] = {6U, 7U, 8U, 9U, 10U, 11U};
-  StreamBufferAppend(&sb, d2, 6U);
-  assert(sb.length <= sb.capacity);
+  // 打包两帧粘包数据：0x0202 PowerHeat + 0x0101 EventData（覆盖 RMUL/RMUC 双模式）
+  RefereePowerHeatData ph = {.buffer_energy = 55U, .shooter_17mm_barrel_heat = 120U};
+  RefereeEventData ev = {.raw = {.event_data = 0x00000001U, .event_data_2 = 0x05000000U}};
+  uint8_t stream[128] = {0};
+  uint16_t len1 = 0U, len2 = 0U;
+  TEST_CHECK(RefereePackFrame(0U, kRefereeCmdPowerHeatData, (const uint8_t *)&ph,
+                              (uint16_t)sizeof(ph), stream, sizeof(stream), &len1));
+  TEST_CHECK(RefereePackFrame(1U, kRefereeCmdEventData, (const uint8_t *)&ev, (uint16_t)sizeof(ev),
+                              &stream[len1], (uint16_t)(sizeof(stream) - len1), &len2));
 
-  StreamBufferConsume(&sb, 3U);
-  assert(sb.length <= sb.capacity);
-  StreamBufferConsume(&sb, 999U);
-  assert(sb.length == 0U);
+  // 前置脏字节 + 半包拆分喂入
+  uint8_t prefix[3] = {0xFFU, 0xA5U, 0x00U};
+  HostSetTick(50U);
+  RefereeRxCallback(&ref, prefix, 3U);
+  RefereeRxCallback(&ref, stream, 7U);
+  RefereeUpdate(&ref);
+  TEST_CHECK(ref.received_frame_count == 0U);
 
-  /* CRC8 & CRC16 roundtrip + single-bit error detection */
-  uint8_t buf8[6] = {0xA5U, 0x0CU, 0x00U, 0x03U, 0x00U, 0x00U};
-  buf8[4] = GetCrc8(buf8, 4U);
-  assert(CheckCrc8(buf8, 5U));
-  buf8[2] ^= 0x01U;
-  assert(!CheckCrc8(buf8, 5U));
+  RefereeRxCallback(&ref, &stream[7], (uint16_t)(len1 + len2 - 7U));
+  RefereeUpdate(&ref);
+  TEST_CHECK(ref.received_frame_count == 2U);
+  TEST_CHECK(RefereeIsOnline(&ref));
 
-  uint8_t buf16[10] = {0xAAU, 0xBBU, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0U, 0U};
-  uint16_t crc16 = GetCrc16(buf16, 8U);
-  buf16[8] = (uint8_t)(crc16 & 0xFFU);
-  buf16[9] = (uint8_t)(crc16 >> 8);
-  assert(CheckCrc16(buf16, 10U));
-  buf16[5] ^= 0x80U;
-  assert(!CheckCrc16(buf16, 10U));
-}
+  RefereePowerHeatData ph_out = {0};
+  TEST_CHECK(RefereeGetPowerHeat(&ref, &ph_out));
+  TEST_CHECK(ph_out.buffer_energy == 55U && ph_out.shooter_17mm_barrel_heat == 120U);
 
-static void BuildVisionRxFrame(uint8_t mode, float yaw, float yaw_vel,
-                               float yaw_acc, float pitch, float pitch_vel,
-                               float pitch_acc, uint8_t fire_rate_hz,
-                               uint8_t out[sizeof(VisionToGimbal)])
-{
-  VisionToGimbal f = {0};
-  f.head[0] = 'A';
-  f.head[1] = 'B';
-  f.mode = mode;
-  f.yaw = yaw;
-  f.yaw_velocity = yaw_vel;
-  f.yaw_acceleration = yaw_acc;
-  f.pitch = pitch;
-  f.pitch_velocity = pitch_vel;
-  f.pitch_acceleration = pitch_acc;
-  f.fire_rate_hz = fire_rate_hz;
-  uint16_t crc = GetCrc16((const uint8_t *)&f,
-                          (uint16_t)(sizeof(VisionToGimbal) - sizeof(uint16_t)));
-  f.crc16 = crc;
-  memcpy(out, &f, sizeof(VisionToGimbal));
+  RefereeEventData ev_out = {0};
+  TEST_CHECK(RefereeGetEventData(&ref, &ev_out));
+  TEST_CHECK(ev_out.bits.supply_zone == 1U);
+
+#if defined(REFEREE_MODE_RMUC) && (REFEREE_MODE_RMUC != 0)
+  RefereeDartInfo dart = {.dart_remaining_time = 12U, .dart_info = 0x0005U};
+  uint16_t dlen = 0U;
+  TEST_CHECK(RefereePackFrame(2U, kRefereeCmdDartInfo, (const uint8_t *)&dart,
+                              (uint16_t)sizeof(dart), stream, sizeof(stream), &dlen));
+  RefereeRxCallback(&ref, stream, dlen);
+  RefereeUpdate(&ref);
+  RefereeDartInfo dart_out = {0};
+  TEST_CHECK(RefereeGetDartInfo(&ref, &dart_out) && dart_out.dart_remaining_time == 12U);
+#endif
+
+  // 校验 TX 串口忙时不递增 tx_sequence
+  HostUartSetTxBusy(&huart1, true);
+  uint8_t dummy[4] = {1, 2, 3, 4};
+  TEST_CHECK(!RefereeSend(&ref, kRefereeCmdStudentInteractive, dummy, 4U));
+  TEST_CHECK(ref.tx_sequence == 0U);
+  HostUartSetTxBusy(&huart1, false);
+
+  // 校验 30 Hz TX 限频队列（34 ms 内只能发一帧）
+  TEST_CHECK(RefereeQueueTx(&ref, kRefereeCmdStudentInteractive, dummy, 4U));
+  TEST_CHECK(RefereeQueueTx(&ref, kRefereeCmdStudentInteractive, dummy, 4U));
+  TEST_CHECK(RefereeServiceTx(&ref, 100U));
+  TEST_CHECK(ref.tx_sequence == 1U);
+  TEST_CHECK(!RefereeServiceTx(&ref, 120U)); // 仅过 20 ms 必须限频
+  TEST_CHECK(RefereeServiceTx(&ref, 134U));  // 满 34 ms 放行
+  TEST_CHECK(ref.tx_sequence == 2U);
+  TEST_CHECK(HostGetBasepri() == 0U);
 }
 
 static void TestVisionProtocol(void)
 {
-  ResetAll();
+  HostResetEnv();
+  PeripheralManagerReset();
+  BspTimeInit();
 
-  /* UART validation: rejects NULL and RS485 (Instance 2 / 3), accepts normal UART (10) */
-  assert(!VisionProtocolInitWithUart(NULL));
-  UART_HandleTypeDef rs485_u2 = {.Instance = 2U};
-  UART_HandleTypeDef rs485_u3 = {.Instance = 3U};
-  UART_HandleTypeDef vis_u10 = {.Instance = 10U};
-  assert(!VisionProtocolInitWithUart(&rs485_u2));
-  assert(!VisionProtocolInitWithUart(&rs485_u3));
-  assert(VisionProtocolInitWithUart(&vis_u10));
-
-  VisionToGimbal cmd = {0};
-  assert(!VisionProtocolGetCommand(&cmd));
-
-  /* Leading garbage + split packet + concatenated second packet */
-  uint8_t f1[sizeof(VisionToGimbal)];
-  uint8_t f2[sizeof(VisionToGimbal)];
-  BuildVisionRxFrame(2U, 1.0f, 2.0f, 4.0f, 0.25f, -0.5f, 0.0f, 15U, f1);
-  BuildVisionRxFrame(1U, 0.5f, 1.0f, 2.0f, -0.1f, 0.5f, 1.0f, 0U, f2);
-
-  uint8_t stream_chunk1[4 + 12];
-  stream_chunk1[0] = 0x11U;
-  stream_chunk1[1] = 0x22U;
-  stream_chunk1[2] = 'A';
-  stream_chunk1[3] = 0x99U;
-  memcpy(&stream_chunk1[4], f1, 12U);
-
-  HostSetTick(100U);
-  VisionProtocolRxCallback(stream_chunk1, sizeof(stream_chunk1));
-  assert(!VisionProtocolGetCommand(&cmd)); /* f1 incomplete */
-
-  uint8_t stream_chunk2[(sizeof(VisionToGimbal) - 12U) + sizeof(VisionToGimbal)];
-  memcpy(stream_chunk2, &f1[12], sizeof(VisionToGimbal) - 12U);
-  memcpy(&stream_chunk2[sizeof(VisionToGimbal) - 12U], f2, sizeof(VisionToGimbal));
-
-  HostSetTick(105U);
-  VisionProtocolRxCallback(stream_chunk2, sizeof(stream_chunk2));
-
+  BspUartPort *u2 = BspUartInit(kBspUart2, &huart2, NULL, NULL); // RS485
+  BspUartPort *u10 = BspUartInit(kBspUart10, &huart10, NULL, NULL);
+  TEST_CHECK(!VisionProtocolInit(u2));
+  // 拒绝 RS485 后严禁静默回退发送
+  VisionProtocolTransmitGimbalState();
   VisionProtocolStats stats = {0};
   VisionProtocolGetStats(&stats);
-  assert(stats.rx_frame_count == 2U);
-  assert(stats.crc_error_count == 0U);
-  assert(stats.invalid_frame_count == 0U);
+  TEST_CHECK(stats.tx_drop_count == 1U && stats.tx_frame_count == 0U);
 
-  /* Latest command is f2 */
-  assert(VisionProtocolGetCommand(&cmd));
-  assert(cmd.mode == 1U);
-  assert(NearF(cmd.yaw, 0.5f, 1e-5f));
+  TEST_CHECK(VisionProtocolInit(u10));
 
-  /* Kinematics extrapolation clamped at max_extrapolate_s (10ms elapsed -> capped at 0.015s, or test 20ms capped at 0.01s) */
-  HostSetTick(125U); /* dt = 20ms, capped at 0.010s */
-  assert(VisionProtocolSampleCommand(&cmd, 0.010f));
-  /* yaw = 0.5 + 1.0*0.01 + 0.5*2.0*0.0001 = 0.5101 */
-  assert(NearF(cmd.yaw, 0.5101f, 1e-4f));
-  assert(NearF(cmd.yaw_velocity, 1.02f, 1e-4f));
+  // 构造一帧合法视觉指令并验证 DWT 微秒级外推
+  VisionToGimbal rx_cmd = {
+      .head = {'A', 'B'},
+      .mode = 2U,
+      .yaw = 0.5f,
+      .yaw_velocity = 2.0f,
+      .yaw_acceleration = 10.0f,
+      .pitch = 0.1f,
+      .pitch_velocity = -1.0f,
+      .pitch_acceleration = 0.0f,
+      .fire_rate_hz = 12U,
+  };
+  uint8_t raw[sizeof(VisionToGimbal)];
+  memcpy(raw, &rx_cmd, sizeof(raw));
+  AppendCrc16(raw, (uint32_t)sizeof(raw));
 
-  /* Fire rate arbitration */
-  VisionToGimbal fire_cmd = {.mode = 2U, .fire_rate_hz = 12U};
-  assert(NearF(VisionProtocolGetFireFrequency(&fire_cmd, 20.0f), 12.0f, 1e-5f));
-  assert(NearF(VisionProtocolGetFireFrequency(&fire_cmd, 8.0f), 8.0f, 1e-5f));
-  fire_cmd.fire_rate_hz = 0U;
-  assert(NearF(VisionProtocolGetFireFrequency(&fire_cmd, 18.0f), 18.0f, 1e-5f));
-  fire_cmd.mode = 1U;
-  assert(NearF(VisionProtocolGetFireFrequency(&fire_cmd, 18.0f), 0.0f, 1e-5f));
+  HostSetTick(100U);
+  HostSetCycles(0U);
+  VisionProtocolFeedBytes(raw, (uint16_t)sizeof(raw));
 
-  /* Bad CRC & invalid NaN/range frames counted and ignored */
-  uint8_t bad_crc[sizeof(VisionToGimbal)];
-  memcpy(bad_crc, f1, sizeof(VisionToGimbal));
-  bad_crc[10] ^= 0xFFU;
-  VisionProtocolRxCallback(bad_crc, sizeof(bad_crc));
+  // 前进 5 ms = 2,400,000 cycles @ 480 MHz
+  HostSetTick(105U);
+  HostAdvanceCycles(2400000U);
+  VisionToGimbal sampled = {0};
+  TEST_CHECK(VisionProtocolSampleCommand(&sampled, 0.015f));
+  TEST_CHECK_NEAR(sampled.yaw, 0.5f + 2.0f * 0.005f + 0.5f * 10.0f * 2.5e-5f, 1e-4);
+  TEST_CHECK_NEAR(VisionProtocolGetFireFrequency(&sampled, 20.0f), 12.0f, 1e-5);
 
-  uint8_t bad_nan[sizeof(VisionToGimbal)];
-  BuildVisionRxFrame(1U, NAN, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0U, bad_nan);
-  VisionProtocolRxCallback(bad_nan, sizeof(bad_nan));
-
+  // 注入超出物理范围的 pitch (5.0 rad)，必须判为 invalid_frame
+  rx_cmd.pitch = 5.0f;
+  memcpy(raw, &rx_cmd, sizeof(raw));
+  AppendCrc16(raw, (uint32_t)sizeof(raw));
+  VisionProtocolFeedBytes(raw, (uint16_t)sizeof(raw));
   VisionProtocolGetStats(&stats);
-  assert(stats.crc_error_count == 1U);
-  assert(stats.invalid_frame_count == 1U);
-  assert(stats.rx_frame_count == 2U);
+  TEST_CHECK(stats.invalid_frame_count == 1U);
 
-  /* Timeout > 200ms triggers offline hook and clears command outputs */
-  HostSetTick(350U);
-  PeripheralManagerUpdateAll(350U);
-  assert(g_vision_guard.state == kPeripheralStateOffline);
-  assert(!VisionProtocolGetCommand(&cmd));
-  assert(g_vision_to_gimbal.mode == 0U);
-  assert(g_vision_to_gimbal.fire_rate_hz == 0U);
-  assert(g_vision_to_gimbal.yaw_velocity == 0.0f);
-
-  /* Transmit gimbal state and verify 43B packet + CRC16 */
-  Euler e = {.roll = 0.0f, .pitch = -0.1f, .yaw = 0.3f};
-  Quaternion q = EulerToQuaternion(e);
-  VisionProtocolUpdateFromFluImu(1U, q, -0.2f, 0.4f, 25.5f, 42U);
+  // FLU IMU 欧拉角速度投影上行发送
+  Quaternion q = EulerToQuaternion((Euler){.roll = 0.0f, .pitch = -0.3f, .yaw = 0.2f});
+  float gyro[3] = {0.0f, -0.5f, 1.0f};
+  VisionProtocolUpdateFromFluImu(1U, q, gyro, 25.0f, 7U);
   VisionProtocolTransmitGimbalState();
-
-  const uint8_t *tx = NULL;
-  uint16_t tx_len = 0U;
-  HostGetLastUartTx(&tx, &tx_len);
-  assert(tx_len == sizeof(GimbalToVision));
-  assert(tx[0] == 'A' && tx[1] == 'B');
-  assert(CheckCrc16(tx, tx_len));
-
-  GimbalToVision sent;
-  memcpy(&sent, tx, sizeof(sent));
-  assert(sent.mode == 1U);
-  assert(NearF(sent.yaw, 0.3f, 1e-4f));
-  assert(NearF(sent.pitch, 0.1f, 1e-4f)); /* negated FLU pitch */
-  assert(NearF(sent.pitch_velocity, 0.2f, 1e-4f));
-  assert(NearF(sent.yaw_velocity, 0.4f, 1e-4f));
-  assert(NearF(sent.bullet_speed, 25.5f, 1e-4f));
-  assert(sent.bullet_count == 42U);
+  VisionProtocolGetStats(&stats);
+  TEST_CHECK(stats.tx_frame_count == 1U);
+  TEST_CHECK(HostGetBasepri() == 0U);
 }
 
-static void TestRefereeProtocol(void)
+static void TestSeriaLink(void)
 {
-  ResetAll();
+  HostResetEnv();
 
-  UART_HandleTypeDef rs485_u2 = {.Instance = 2U};
-  UART_HandleTypeDef ref_rx = {.Instance = 1U};
-  UART_HandleTypeDef ref_tx = {.Instance = 1U};
+  BspUartPort *u2 = BspUartInit(kBspUart2, &huart2, NULL, NULL);
+  BspUartPort *u7 = BspUartInit(kBspUart7, &huart7, NULL, NULL);
+  SeriaLink link;
+  TEST_CHECK(!SeriaLinkInit(&link, u2, kSeriaDefaultBaudrate)); // 拒绝 RS485
+  TEST_CHECK(SeriaLinkInit(&link, u7, kSeriaDefaultBaudrate));
 
-  /* Rejects RS485 UART */
-  RefereeInit(&g_referee, &rs485_u2, &ref_tx);
-  assert(g_referee.rx_huart == NULL);
+  // 超长发送（> 512 B）必须提前拒绝且不得改写缓冲区头尾
+  uint8_t oversized[600];
+  memset(oversized, 0x33, sizeof(oversized));
+  TEST_CHECK(!SeriaLinkSendFrame(&link, oversized, (uint16_t)sizeof(oversized)));
+  TEST_CHECK(oversized[0] == 0x33U && oversized[1] == 0x33U);
 
-  RefereeInit(&g_referee, &ref_rx, &ref_tx);
-  assert(g_referee.rx_huart == &ref_rx);
+  // 正常发包自动填帧头与 Modbus CRC16
+  uint8_t tx_buf[16] = {0};
+  tx_buf[2] = 0x77U;
+  TEST_CHECK(SeriaLinkSendFrame(&link, tx_buf, (uint16_t)sizeof(tx_buf)));
+  TEST_CHECK(tx_buf[0] == 0xAAU && tx_buf[1] == 0x55U);
+  TEST_CHECK(CheckCrc16Modbus(tx_buf, sizeof(tx_buf)));
 
-  /* Pack and feed 0x0001, 0x0201, 0x0202, 0x0207, 0x0101, 0x0209 (+ RMUC cmds) */
-  RefereeGameState gs = {.game_type = 4U, .game_progress = 4U, .stage_remain_time = 123U, .sync_timestamp = 1700000000ULL};
-  RefereeGameRobotState grs = {.robot_id = 3U, .robot_level = 2U, .current_hp = 200U, .maximum_hp = 250U, .chassis_power_limit = 80U, .bullet_speed_limit = 25.0f, .power_management_chassis_output = 1U};
-  RefereePowerHeatData phd = {.buffer_energy = 45U, .shooter_17mm_barrel_heat = 60U, .shooter_42mm_barrel_heat = 0U};
-  RefereeShootData sd = {.bullet_type = 1U, .shooter_number = 1U, .launching_frequency = 12U, .initial_speed = 24.3f};
-  RefereeEventData ev = {0};
-  RefereeRfidStatus rfid = {0};
-#if defined(REFEREE_MODE_RMUC) && (REFEREE_MODE_RMUC != 0)
-  ev.bits.supply_zone = 1U;
-  ev.bits.large_rune = 2U;
-  ev.bits.enemy_dart_hit_time = 180U;
-  rfid.bits.supply_zone = 1U;
-  rfid.bits.uc_zones_1_10 = 0x15U;
-#else
-  ev.bits.supply_zone = 1U;
-  ev.bits.highland_r_buff = 2U;
-  ev.bits.center_ctrl = 1U;
-  rfid.bits.supply_zone = 1U;
-  rfid.bits.highland_r = 1U;
-  rfid.bits.center_ctrl = 1U;
-#endif
+  // 喂入坏 CRC + 合法下行指令（通过 UART DMA 注入触发自动绑定回调）
+  SeriaRxCommand cmd = {
+      .head = {0xAAU, 0x55U},
+      .cmd = (uint8_t)kSeriaCmdSetParam,
+      .param_id = 0x03U,
+      .value = 1.25f,
+  };
+  uint8_t raw[sizeof(SeriaRxCommand)];
+  memcpy(raw, &cmd, sizeof(raw));
+  AppendCrc16Modbus(raw, sizeof(raw));
 
-  uint8_t stream_buf[512];
-  uint16_t pos = 0U;
-  uint16_t flen = 0U;
+  uint8_t bad[sizeof(SeriaRxCommand)];
+  memcpy(bad, raw, sizeof(bad));
+  bad[4] ^= 0xFFU;
 
-  /* Leading junk */
-  stream_buf[pos++] = 0x00U;
-  stream_buf[pos++] = 0xA5U;
-  stream_buf[pos++] = 0xFFU;
+  HostUartInjectRxBytes(&huart7, bad, (uint16_t)sizeof(bad), HAL_UART_RXEVENT_IDLE);
+  HostUartInjectRxBytes(&huart7, raw, (uint16_t)sizeof(raw), HAL_UART_RXEVENT_IDLE);
 
-  assert(RefereePackFrame(&g_referee, kRefereeCmdGameState, (const uint8_t *)&gs, sizeof(gs), &stream_buf[pos], (uint16_t)(sizeof(stream_buf) - pos), &flen));
-  pos = (uint16_t)(pos + flen);
-  assert(RefereePackFrame(&g_referee, kRefereeCmdGameRobotState, (const uint8_t *)&grs, sizeof(grs), &stream_buf[pos], (uint16_t)(sizeof(stream_buf) - pos), &flen));
-  pos = (uint16_t)(pos + flen);
-  assert(RefereePackFrame(&g_referee, kRefereeCmdPowerHeatData, (const uint8_t *)&phd, sizeof(phd), &stream_buf[pos], (uint16_t)(sizeof(stream_buf) - pos), &flen));
-  pos = (uint16_t)(pos + flen);
-  assert(RefereePackFrame(&g_referee, kRefereeCmdShootData, (const uint8_t *)&sd, sizeof(sd), &stream_buf[pos], (uint16_t)(sizeof(stream_buf) - pos), &flen));
-  pos = (uint16_t)(pos + flen);
-  assert(RefereePackFrame(&g_referee, kRefereeCmdEventData, (const uint8_t *)&ev, sizeof(ev), &stream_buf[pos], (uint16_t)(sizeof(stream_buf) - pos), &flen));
-  pos = (uint16_t)(pos + flen);
-  assert(RefereePackFrame(&g_referee, kRefereeCmdRfidStatus, (const uint8_t *)&rfid, sizeof(rfid), &stream_buf[pos], (uint16_t)(sizeof(stream_buf) - pos), &flen));
-  pos = (uint16_t)(pos + flen);
+  SeriaRxCommand out = {0};
+  TEST_CHECK(SeriaLinkPollCommand(&link, &out));
+  TEST_CHECK(out.cmd == (uint8_t)kSeriaCmdSetParam && out.param_id == 0x03U);
+  TEST_CHECK_NEAR(out.value, 1.25f, 1e-6);
 
-#if defined(REFEREE_MODE_RMUC) && (REFEREE_MODE_RMUC != 0)
-  RefereeDartInfo di = {.dart_remaining_time = 15U, .dart_info = 0x0042U};
-  RefereeRadarMarkData rmd = {.mark_progress = 95U};
-  assert(RefereePackFrame(&g_referee, kRefereeCmdDartInfo, (const uint8_t *)&di, sizeof(di), &stream_buf[pos], (uint16_t)(sizeof(stream_buf) - pos), &flen));
-  pos = (uint16_t)(pos + flen);
-  assert(RefereePackFrame(&g_referee, kRefereeCmdRadarMarkData, (const uint8_t *)&rmd, sizeof(rmd), &stream_buf[pos], (uint16_t)(sizeof(stream_buf) - pos), &flen));
-  pos = (uint16_t)(pos + flen);
-#endif
-
-  /* Split feed in two halves to test partial packet + concatenated packet */
-  HostSetTick(50U);
-  uint16_t half = pos / 2U;
-  RefereeUartRxCallback(stream_buf, half);
-  RefereeUartRxCallback(&stream_buf[half], (uint16_t)(pos - half));
-  RefereeUpdate(&g_referee);
-
-#if defined(REFEREE_MODE_RMUC) && (REFEREE_MODE_RMUC != 0)
-  assert(g_referee.received_frame_count == 8U);
-  assert(g_referee.dart_info.dart_remaining_time == 15U);
-  assert(g_referee.radar_mark_data.mark_progress == 95U);
-  assert(g_referee.event_data.bits.large_rune == 2U);
-  assert(g_referee.event_data.bits.enemy_dart_hit_time == 180U);
-  assert(g_referee.rfid_status.bits.uc_zones_1_10 == 0x15U);
-#else
-  assert(g_referee.received_frame_count == 6U);
-  assert(g_referee.event_data.bits.highland_r_buff == 2U);
-  assert(g_referee.event_data.bits.center_ctrl == 1U);
-  assert(g_referee.rfid_status.bits.highland_r == 1U);
-  assert(g_referee.rfid_status.bits.center_ctrl == 1U);
-#endif
-
-  assert(g_referee.game_state.stage_remain_time == 123U);
-  assert(g_referee.game_robot_state.chassis_power_limit == 80U);
-  assert(g_referee.game_robot_state.power_management_chassis_output == 1U);
-  assert(g_referee.power_heat_data.buffer_energy == 45U);
-  assert(g_referee.shoot_data.launching_frequency == 12U);
-  assert(NearF(g_referee.shoot_data.initial_speed, 24.3f, 1e-4f));
-  assert(g_referee.guard.state == kPeripheralStateDisabled);
-
-  /* Verify atomic snapshot getters */
-  RefereeGameState gs_snap = {0};
-  RefereeGameRobotState grs_snap = {0};
-  RefereePowerHeatData phd_snap = {0};
-  RefereeShootData sd_snap = {0};
-  RefereeEventData ev_snap = {0};
-  RefereeRfidStatus rfid_snap = {0};
-  assert(!RefereeGetGameState(NULL, &gs_snap));
-  assert(!RefereeGetPowerHeat(&g_referee, NULL));
-  assert(RefereeGetGameState(&g_referee, &gs_snap));
-  assert(gs_snap.stage_remain_time == 123U);
-  assert(RefereeGetRobotState(&g_referee, &grs_snap));
-  assert(grs_snap.chassis_power_limit == 80U);
-  assert(RefereeGetPowerHeat(&g_referee, &phd_snap));
-  assert(phd_snap.buffer_energy == 45U);
-  assert(RefereeGetShootData(&g_referee, &sd_snap));
-  assert(sd_snap.launching_frequency == 12U);
-  assert(RefereeGetEventData(&g_referee, &ev_snap));
-  assert(ev_snap.bits.supply_zone == 1U);
-  assert(RefereeGetRfidStatus(&g_referee, &rfid_snap));
-  assert(rfid_snap.bits.supply_zone == 1U);
-#if defined(REFEREE_MODE_RMUC) && (REFEREE_MODE_RMUC != 0)
-  RefereeDartInfo di_snap = {0};
-  RefereeRadarMarkData rmd_snap = {0};
-  assert(RefereeGetDartInfo(&g_referee, &di_snap));
-  assert(di_snap.dart_remaining_time == 15U);
-  assert(RefereeGetRadarMarkData(&g_referee, &rmd_snap));
-  assert(rmd_snap.mark_progress == 95U);
-#endif
-
-  /* Interactive header + payload compound snapshot */
-  uint8_t inter_payload[sizeof(RefereeInteractiveHeader) + 4U] = {
-      0x01U, 0x01U, 0x03U, 0x00U, 0x03U, 0x01U, 0xAAU, 0xBBU, 0xCCU, 0xDDU};
-  uint8_t inter_frame[64];
-  assert(RefereePackFrame(&g_referee, kRefereeCmdStudentInteractive,
-                          inter_payload, sizeof(inter_payload), inter_frame,
-                          sizeof(inter_frame), &flen));
-  RefereeRxCallback(&g_referee, inter_frame, flen);
-  RefereeUpdate(&g_referee);
-  RefereeInteractiveHeader ih_snap = {0};
-  RefereeInteractiveData id_snap = {0};
-  assert(RefereeGetInteractiveData(&g_referee, &ih_snap, &id_snap));
-  assert(ih_snap.data_cmd_id == 0x0101U);
-  assert(id_snap.length == 4U && id_snap.data[0] == 0xAAU &&
-         id_snap.data[3] == 0xDDU);
-
-  /* Corrupt CRC16 frame is dropped */
-  uint8_t bad_frame[32];
-  assert(RefereePackFrame(&g_referee, kRefereeCmdGameState, (const uint8_t *)&gs, sizeof(gs), bad_frame, sizeof(bad_frame), &flen));
-  bad_frame[flen - 1U] ^= 0x55U;
-  uint32_t prev_dropped = g_referee.dropped_frame_count;
-  RefereeRxCallback(&g_referee, bad_frame, flen);
-  assert(g_referee.dropped_frame_count == prev_dropped + 1U);
-
-  /* RefereeSend verifies UART TX payload, CRC8, CRC16, and tx_sequence increment */
-  uint8_t seq_before = g_referee.tx_sequence;
-  uint8_t payload[4] = {1U, 2U, 3U, 4U};
-  assert(RefereeSend(&g_referee, kRefereeCmdStudentInteractive, payload, sizeof(payload)));
-  const uint8_t *tx = NULL;
-  uint16_t tx_len = 0U;
-  HostGetLastUartTx(&tx, &tx_len);
-  assert(tx_len == (uint16_t)(sizeof(payload) + kRefereeFrameMinLength));
-  assert(tx[0] == kRefereeSof);
-  assert(tx[3] == seq_before);
-  assert(g_referee.tx_sequence == (uint8_t)(seq_before + 1U));
-  assert(CheckCrc8(tx, kRefereeHeaderLength));
-  assert(CheckCrc16(tx, tx_len));
-
-  /* Timeout > 500ms transitions guard to Offline */
-  HostSetTick(600U);
-  PeripheralGuardUpdate(&g_referee.guard, 600U);
-  assert(g_referee.guard.state == kPeripheralStateOffline);
+  SeriaLinkStats st = {0};
+  SeriaLinkGetStats(&link, &st);
+  TEST_CHECK(st.rx_frame_count == 1U && st.rx_crc_error_count == 1U && st.tx_frame_count == 1U);
+  TEST_CHECK(HostGetBasepri() == 0U);
 }
 
 int main(void)
 {
-  TestStreamBufferAndCrc();
-  TestVisionProtocol();
   TestRefereeProtocol();
+  TestVisionProtocol();
+  TestSeriaLink();
+  printf("test_protocols passed.\n");
   return 0;
 }

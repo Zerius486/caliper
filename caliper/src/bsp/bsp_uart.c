@@ -1,290 +1,416 @@
 #include "bsp_uart.h"
 
-#include <stdint.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "bsp_critical.h"
-#include "stm32h7xx_hal.h"
 
-// 纯原始 DMA 收发缓冲区结构体，单独放入 Non-Cacheable .dma_buffer (NOLOAD) 并按 32B 对齐
-typedef struct
+enum
 {
-  uint8_t rx[kUartBufferSize] __attribute__((aligned(32)));
-  uint8_t tx[kUartBufferSize] __attribute__((aligned(32)));
-} UartDmaBuffer;
+  kBspUartStdRxSize = 512U,
+  kBspUartStdTxSize = 512U,
+  kBspUart5RxSize = 128U, // UART5 专用于仅接收的 SBUS/DT7，省去无用 512 B TX 缓冲
+};
 
-// 控制元数据保留在 .bss（启动清零、可被 D-Cache 缓存，避免混入 NOLOAD 段）
-UartObject g_uart_object[kUartNbr] = {0};
+// 仅原始 DMA 收发数组置于 Non-Cacheable RAM_D2（32 B 对齐），控制元数据保留在 .bss
+static uint8_t s_uart1_rx[kBspUartStdRxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart1_tx[kBspUartStdTxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart2_rx[kBspUartStdRxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart2_tx[kBspUartStdTxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart3_rx[kBspUartStdRxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart3_tx[kBspUartStdTxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart5_rx[kBspUart5RxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart7_rx[kBspUartStdRxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart7_tx[kBspUartStdTxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart10_rx[kBspUartStdRxSize] __attribute__((section(".dma_buffer"), aligned(32)));
+static uint8_t s_uart10_tx[kBspUartStdTxSize] __attribute__((section(".dma_buffer"), aligned(32)));
 
-static UartDmaBuffer s_uart_dma_buffers[kUartNbr]
-    __attribute__((section(".dma_buffer"), aligned(32)));
-
-static void UartBindBuffers(uint8_t index)
+struct BspUartPort
 {
-  g_uart_object[index].rx_buffer = s_uart_dma_buffers[index].rx;
-  g_uart_object[index].tx_buffer = s_uart_dma_buffers[index].tx;
+  UART_HandleTypeDef *huart;
+  uint8_t *rx_buf;
+  uint8_t *tx_buf;
+  uint16_t rx_size;
+  uint16_t tx_size;
+  uint16_t rx_old_pos;
+  volatile uint8_t tx_submitting;
+  volatile bool rx_recovery_needed;
+  volatile bool tx_recovery_needed;
+  BspUartRxCallback rx_cb;
+  void *rx_ctx;
+  volatile uint32_t rx_bytes;
+  volatile uint32_t tx_frames;
+  volatile uint32_t tx_dropped;
+  volatile uint32_t err_ore_count;
+  volatile uint32_t err_frame_count;
+  volatile uint32_t err_dma_count;
+  bool initialized;
+};
+
+static struct BspUartPort s_uart_ports[kBspUartCount] = {0};
+
+static void BspUartAssignBuffers(BspUartId id, struct BspUartPort *port)
+{
+  switch (id)
+  {
+  case kBspUart1:
+    port->rx_buf = s_uart1_rx;
+    port->tx_buf = s_uart1_tx;
+    port->rx_size = kBspUartStdRxSize;
+    port->tx_size = kBspUartStdTxSize;
+    break;
+  case kBspUart2:
+    port->rx_buf = s_uart2_rx;
+    port->tx_buf = s_uart2_tx;
+    port->rx_size = kBspUartStdRxSize;
+    port->tx_size = kBspUartStdTxSize;
+    break;
+  case kBspUart3:
+    port->rx_buf = s_uart3_rx;
+    port->tx_buf = s_uart3_tx;
+    port->rx_size = kBspUartStdRxSize;
+    port->tx_size = kBspUartStdTxSize;
+    break;
+  case kBspUart5:
+    port->rx_buf = s_uart5_rx;
+    port->tx_buf = NULL;
+    port->rx_size = kBspUart5RxSize;
+    port->tx_size = 0U;
+    break;
+  case kBspUart7:
+    port->rx_buf = s_uart7_rx;
+    port->tx_buf = s_uart7_tx;
+    port->rx_size = kBspUartStdRxSize;
+    port->tx_size = kBspUartStdTxSize;
+    break;
+  case kBspUart10:
+    port->rx_buf = s_uart10_rx;
+    port->tx_buf = s_uart10_tx;
+    port->rx_size = kBspUartStdRxSize;
+    port->tx_size = kBspUartStdTxSize;
+    break;
+  default:
+    port->rx_buf = NULL;
+    port->tx_buf = NULL;
+    port->rx_size = 0U;
+    port->tx_size = 0U;
+    break;
+  }
 }
 
-/**
- * @brief 获取已绑定UART句柄的对象实例索引
- * @param huart UART句柄
- * @return UART对象实例索引，0xFF表示未找到或无效
- */
-uint8_t UartIndex(UART_HandleTypeDef *huart)
+static struct BspUartPort *BspUartFindByHandle(const UART_HandleTypeDef *huart)
 {
   if (huart == NULL)
   {
-    return 0xFFU;
+    return NULL;
   }
-  for (uint8_t i = 0U; i < (uint8_t)kUartNbr; ++i)
+  for (uint32_t i = 0U; i < (uint32_t)kBspUartCount; ++i)
   {
-    if (g_uart_object[i].huart == huart)
+    if (s_uart_ports[i].initialized && s_uart_ports[i].huart == huart)
     {
-      return i;
+      return &s_uart_ports[i];
     }
   }
-  return 0xFFU;
+  return NULL;
 }
 
-static uint8_t UartFindOrAllocIndex(UART_HandleTypeDef *huart)
+static bool BspUartStartRxDma(struct BspUartPort *port)
 {
-  if (huart == NULL)
-  {
-    return 0xFFU;
-  }
-  uint32_t primask = BspEnterCritical();
-  uint8_t empty_index = 0xFFU;
-  for (uint8_t i = 0U; i < (uint8_t)kUartNbr; ++i)
-  {
-    if (g_uart_object[i].huart == huart)
-    {
-      BspExitCritical(primask);
-      return i;
-    }
-    if (empty_index == 0xFFU && g_uart_object[i].huart == NULL)
-    {
-      empty_index = i;
-    }
-  }
-  if (empty_index != 0xFFU)
-  {
-    g_uart_object[empty_index].huart = huart;
-    UartBindBuffers(empty_index);
-  }
-  BspExitCritical(primask);
-  return empty_index;
-}
-
-/**
- * @brief 判断是否为RS485电机总线串口（USART2/USART3）
- * @param huart UART句柄
- * @return true 为RS485串口; false 非RS485串口
- */
-bool UartIsRs485(UART_HandleTypeDef *huart)
-{
-  return huart != NULL &&
-         (huart->Instance == USART2 || huart->Instance == USART3);
-}
-
-/**
- * @brief 动态配置UART波特率（非RS485串口适用）
- * @param huart UART句柄
- * @param baudrate 目标波特率（bps）
- * @return true 配置成功; false 参数无效或HAL初始化失败
- */
-bool UartSetBaudrate(UART_HandleTypeDef *huart, uint32_t baudrate)
-{
-  if (huart == NULL || baudrate == 0U)
+  if (port == NULL || port->huart == NULL || port->rx_buf == NULL || port->rx_size == 0U)
   {
     return false;
   }
-  if (huart->Init.BaudRate == baudrate)
+  port->rx_old_pos = 0U;
+  HAL_StatusTypeDef st = HAL_UARTEx_ReceiveToIdle_DMA(port->huart, port->rx_buf, port->rx_size);
+  if (st != HAL_OK)
   {
-    return true;
+    (void)HAL_UART_AbortReceive(port->huart);
+    st = HAL_UARTEx_ReceiveToIdle_DMA(port->huart, port->rx_buf, port->rx_size);
   }
-
-  uint8_t index = UartIndex(huart);
-  if (index != 0xFFU)
-  {
-    g_uart_object[index].tx_submitting = 0U;
-  }
-  (void)HAL_UART_Abort(huart);
-  huart->Init.BaudRate = baudrate;
-  return HAL_UART_Init(huart) == HAL_OK;
+  return st == HAL_OK;
 }
 
-static void UartStartRxDma(uint32_t index)
+BspUartPort *BspUartInit(BspUartId id, UART_HandleTypeDef *huart, BspUartRxCallback rx_cb,
+                         void *ctx)
 {
-  UART_HandleTypeDef *huart = g_uart_object[index].huart;
-  uint8_t *rx_buffer = g_uart_object[index].rx_buffer;
-  if (huart == NULL || rx_buffer == NULL)
+  if ((uint32_t)id >= (uint32_t)kBspUartCount || huart == NULL)
   {
-    return;
+    return NULL;
   }
 
-  g_uart_object[index].rx_old_pos = 0U;
-  __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_FEF |
-                                   UART_CLEAR_NEF | UART_CLEAR_PEF);
-  if (HAL_UARTEx_ReceiveToIdle_DMA(huart, rx_buffer, kUartBufferSize) != HAL_OK)
-  {
-    (void)HAL_UART_AbortReceive(huart);
-    __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_FEF |
-                                     UART_CLEAR_NEF | UART_CLEAR_PEF);
-    (void)HAL_UARTEx_ReceiveToIdle_DMA(huart, rx_buffer, kUartBufferSize);
-  }
-}
+  struct BspUartPort *port = &s_uart_ports[id];
 
-/**
- * @brief 初始化UART
- * @param huart UART句柄
- * @param callback 接收回调函数指针
- */
-void UartInit(UART_HandleTypeDef *huart, UartRxCallback callback)
-{
-  uint32_t index = UartFindOrAllocIndex(huart);
-  if (index == 0xFFU)
+  // 先在任务上下文安全停止旧传输，避免在临界区外清零活跃端口槽
+  if (port->initialized && port->huart != NULL)
   {
-    return;
+    (void)HAL_UART_Abort(port->huart);
   }
 
-  memset(&g_uart_object[index], 0, sizeof(g_uart_object[index]));
-  UartBindBuffers((uint8_t)index);
-  g_uart_object[index].huart = huart;
-  g_uart_object[index].callback = callback;
-  UartStartRxDma(index);
+  uint32_t saved = BspEnterCritical();
+  memset(port, 0, sizeof(*port));
+  BspUartAssignBuffers(id, port);
+  port->huart = huart;
+  port->rx_cb = rx_cb;
+  port->rx_ctx = ctx;
+  port->initialized = true;
+  BspExitCritical(saved);
+
+  if (!BspUartStartRxDma(port))
+  {
+    port->rx_recovery_needed = true;
+  }
+  return port;
 }
 
-/**
- * @brief 发送UART数据帧
- * @param huart UART句柄
- * @param tx_data 发送数据指针
- * @param tx_length 发送长度
- */
-void UartTransmit(UART_HandleTypeDef *huart, uint8_t *tx_data,
-                  uint16_t tx_length)
+BspUartPort *BspUartGetPort(BspUartId id)
 {
-  (void)UartTransmitTry(huart, tx_data, tx_length);
+  if ((uint32_t)id >= (uint32_t)kBspUartCount)
+  {
+    return NULL;
+  }
+  return s_uart_ports[id].initialized ? &s_uart_ports[id] : NULL;
 }
 
-/**
- * @brief 提交UART DMA发送
- * @param huart UART句柄
- * @param tx_data 发送数据指针
- * @param tx_length 发送长度
- * @return 是否成功提交
- */
-bool UartTransmitTry(UART_HandleTypeDef *huart, uint8_t *tx_data,
-                     uint16_t tx_length)
+bool BspUartSetRxCallback(BspUartPort *port, BspUartRxCallback rx_cb, void *ctx)
 {
-  uint32_t index = UartFindOrAllocIndex(huart);
-  if (index == 0xFFU || tx_data == NULL || tx_length == 0U ||
-      tx_length > kUartBufferSize || g_uart_object[index].tx_buffer == NULL)
+  if (port == NULL || !port->initialized)
+  {
+    return false;
+  }
+  uint32_t saved = BspEnterCritical();
+  port->rx_cb = rx_cb;
+  port->rx_ctx = ctx;
+  BspExitCritical(saved);
+  return true;
+}
+
+bool BspUartIsRs485(const BspUartPort *port)
+{
+  if (port == NULL || !port->initialized || port->huart == NULL || port->huart->Instance == NULL)
+  {
+    return false;
+  }
+  return (port->huart->Instance->CR3 & USART_CR3_DEM) != 0U;
+}
+
+bool BspUartSetBaudrate(BspUartPort *port, uint32_t baudrate)
+{
+  if (port == NULL || !port->initialized || port->huart == NULL || baudrate == 0U)
+  {
+    return false;
+  }
+  if (BspUartIsRs485(port))
   {
     return false;
   }
 
-  // 仅在极短临界区内抢占发送槽位，将 memcpy 与 HAL_UART_Transmit_DMA 移出关中断窗口
-  uint32_t primask = BspEnterCritical();
-  bool ready = !g_uart_object[index].tx_submitting &&
-               huart->gState == HAL_UART_STATE_READY &&
-               huart->hdmatx != NULL &&
-               huart->hdmatx->State == HAL_DMA_STATE_READY;
-  if (!ready)
+  (void)HAL_UART_Abort(port->huart);
+
+  uint32_t saved = BspEnterCritical();
+  port->tx_submitting = 0U;
+  port->rx_recovery_needed = false;
+  port->tx_recovery_needed = false;
+  BspExitCritical(saved);
+
+  port->huart->Init.BaudRate = baudrate;
+  if (HAL_UART_Init(port->huart) != HAL_OK)
   {
-    BspExitCritical(primask);
     return false;
   }
-  g_uart_object[index].tx_submitting = 1U;
-  BspExitCritical(primask);
 
-  memcpy(g_uart_object[index].tx_buffer, tx_data, tx_length);
-  __DMB();
-  HAL_StatusTypeDef status =
-      HAL_UART_Transmit_DMA(huart, g_uart_object[index].tx_buffer, tx_length);
-  __DMB();
-  g_uart_object[index].tx_submitting = 0U;
+  return BspUartStartRxDma(port);
+}
+
+bool BspUartTransmitReady(const BspUartPort *port)
+{
+  if (port == NULL || !port->initialized || port->huart == NULL || port->tx_buf == NULL ||
+      port->tx_size == 0U || port->tx_recovery_needed || port->tx_submitting != 0U)
+  {
+    return false;
+  }
+  if (port->huart->gState != HAL_UART_STATE_READY)
+  {
+    return false;
+  }
+  if (port->huart->hdmatx != NULL && port->huart->hdmatx->State != HAL_DMA_STATE_READY)
+  {
+    return false;
+  }
+  return true;
+}
+
+bool BspUartTransmitTry(BspUartPort *port, const uint8_t *tx_data, uint16_t tx_len)
+{
+  if (port == NULL || !port->initialized || port->huart == NULL || port->tx_buf == NULL ||
+      tx_data == NULL || tx_len == 0U || tx_len > port->tx_size)
+  {
+    return false;
+  }
+
+  uint32_t saved = BspEnterCritical();
+  if (port->tx_recovery_needed || port->tx_submitting != 0U ||
+      port->huart->gState != HAL_UART_STATE_READY ||
+      (port->huart->hdmatx != NULL && port->huart->hdmatx->State != HAL_DMA_STATE_READY))
+  {
+    port->tx_dropped++;
+    BspExitCritical(saved);
+    return false;
+  }
+  port->tx_submitting = 1U;
+  BspExitCritical(saved);
+
+  memcpy(port->tx_buf, tx_data, tx_len);
+  HAL_StatusTypeDef status = HAL_UART_Transmit_DMA(port->huart, port->tx_buf, tx_len);
+
+  saved = BspEnterCritical();
+  port->tx_submitting = 0U;
+  if (status == HAL_OK)
+  {
+    port->tx_frames++;
+  }
+  else
+  {
+    port->tx_dropped++;
+  }
+  BspExitCritical(saved);
   return status == HAL_OK;
 }
 
-/**
- * @brief 检查UART DMA发送通道是否空闲
- * @param huart UART句柄
- * @return 是否可立即提交发送
- */
-bool UartTransmitReady(UART_HandleTypeDef *huart)
+void BspUartServiceRecovery(BspUartPort *port)
 {
-  if (huart == NULL || huart->gState != HAL_UART_STATE_READY ||
-      huart->hdmatx == NULL || huart->hdmatx->State != HAL_DMA_STATE_READY)
-  {
-    return false;
-  }
-  uint8_t index = UartFindOrAllocIndex(huart);
-  return index != 0xFFU && !g_uart_object[index].tx_submitting;
-}
-
-/**
- * @brief HAL库 UART接收事件回调函数（Circular DMA环形增量读取）
- * @param huart UART句柄
- * @param rx_pos 当前DMA写入游标（0..kUartBufferSize）
- */
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t rx_pos)
-{
-  uint32_t index = UartIndex(huart);
-  if (index == 0xFFU || rx_pos > kUartBufferSize)
+  if (port == NULL || !port->initialized || port->huart == NULL)
   {
     return;
   }
 
-  uint16_t old_pos = g_uart_object[index].rx_old_pos;
+  if (port->tx_recovery_needed)
+  {
+    (void)HAL_UART_AbortTransmit(port->huart);
+    uint32_t saved = BspEnterCritical();
+    port->tx_submitting = 0U;
+    port->tx_recovery_needed = false;
+    BspExitCritical(saved);
+  }
+
+  if (port->rx_recovery_needed)
+  {
+    (void)HAL_UART_AbortReceive(port->huart);
+    if (BspUartStartRxDma(port))
+    {
+      port->rx_recovery_needed = false;
+    }
+  }
+}
+
+void BspUartServiceAll(void)
+{
+  for (uint32_t i = 0U; i < (uint32_t)kBspUartCount; ++i)
+  {
+    if (s_uart_ports[i].initialized)
+    {
+      BspUartServiceRecovery(&s_uart_ports[i]);
+    }
+  }
+}
+
+bool BspUartGetStats(const BspUartPort *port, BspUartStats *out)
+{
+  if (port == NULL || !port->initialized || out == NULL)
+  {
+    return false;
+  }
+  uint32_t saved = BspEnterCritical();
+  out->rx_bytes = port->rx_bytes;
+  out->tx_frames = port->tx_frames;
+  out->tx_dropped = port->tx_dropped;
+  out->err_ore_count = port->err_ore_count;
+  out->err_frame_count = port->err_frame_count;
+  out->err_dma_count = port->err_dma_count;
+  BspExitCritical(saved);
+  return true;
+}
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t rx_pos)
+{
+  struct BspUartPort *port = BspUartFindByHandle(huart);
+  if (port == NULL || port->rx_buf == NULL || rx_pos > port->rx_size)
+  {
+    return;
+  }
+
+  // 修复 Circular DMA + IDLE 512 B 历史重放：
+  // TC 刚将 rx_old_pos 归零后，紧随其后的 IDLE 传入 Size = rx_size（NDTR == rx_size）
+  if (HAL_UARTEx_GetRxEventType(huart) == HAL_UART_RXEVENT_IDLE && rx_pos == port->rx_size)
+  {
+    rx_pos = 0U;
+  }
+
+  uint16_t old_pos = port->rx_old_pos;
   if (rx_pos == old_pos)
   {
     return;
   }
 
-  UartRxCallback callback = g_uart_object[index].callback;
-  uint8_t *rx_buf = g_uart_object[index].rx_buffer;
-  if (rx_buf == NULL)
-  {
-    return;
-  }
+  BspUartRxCallback cb = port->rx_cb;
+  void *ctx = port->rx_ctx;
+  uint8_t *rx_buf = port->rx_buf;
 
   if (rx_pos > old_pos)
   {
-    uint16_t len = rx_pos - old_pos;
-    g_uart_object[index].rx_old_pos =
-        (rx_pos == kUartBufferSize) ? 0U : rx_pos;
-    if (callback != NULL)
+    uint16_t len = (uint16_t)(rx_pos - old_pos);
+    port->rx_old_pos = (rx_pos == port->rx_size) ? 0U : rx_pos;
+    port->rx_bytes += len;
+    if (cb != NULL)
     {
-      callback(&rx_buf[old_pos], len);
+      cb(&rx_buf[old_pos], len, ctx);
     }
   }
   else
   {
-    uint16_t tail_len = kUartBufferSize - old_pos;
-    g_uart_object[index].rx_old_pos = rx_pos;
-    if (callback != NULL)
+    uint16_t tail_len = (uint16_t)(port->rx_size - old_pos);
+    port->rx_old_pos = rx_pos;
+    port->rx_bytes += (uint32_t)tail_len + (uint32_t)rx_pos;
+    if (cb != NULL)
     {
-      callback(&rx_buf[old_pos], tail_len);
+      cb(&rx_buf[old_pos], tail_len, ctx);
       if (rx_pos > 0U)
       {
-        callback(&rx_buf[0], rx_pos);
+        cb(&rx_buf[0], rx_pos, ctx);
       }
     }
   }
 }
 
-/**
- * @brief HAL库 UART错误回调函数
- * @param huart UART句柄
- */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-  uint32_t index = UartIndex(huart);
-  if (index == 0xFFU || g_uart_object[index].huart == NULL)
+  struct BspUartPort *port = BspUartFindByHandle(huart);
+  if (port == NULL)
   {
     return;
   }
 
-  (void)HAL_UART_AbortReceive(huart);
-  UartStartRxDma(index);
+  uint32_t err = huart->ErrorCode;
+  if ((err & HAL_UART_ERROR_ORE) != 0U)
+  {
+    port->err_ore_count++;
+  }
+  if ((err & (HAL_UART_ERROR_FE | HAL_UART_ERROR_NE | HAL_UART_ERROR_PE)) != 0U)
+  {
+    port->err_frame_count++;
+  }
+  if ((err & HAL_UART_ERROR_DMA) != 0U)
+  {
+    port->err_dma_count++;
+  }
+
+  __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_FEF | UART_CLEAR_NEF | UART_CLEAR_PEF);
+
+  // 严禁在 ISR 中调用阻塞 HAL_UART_AbortReceive，标记交由任务态 BspUartServiceRecovery 重启
+  port->rx_recovery_needed = true;
+  if ((err & HAL_UART_ERROR_DMA) != 0U ||
+      (huart->hdmatx != NULL && huart->hdmatx->State != HAL_DMA_STATE_READY &&
+       huart->gState == HAL_UART_STATE_READY))
+  {
+    port->tx_recovery_needed = true;
+  }
 }

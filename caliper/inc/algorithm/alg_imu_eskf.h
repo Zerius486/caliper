@@ -1,53 +1,66 @@
+/**
+ * @file alg_imu_eskf.h
+ * @brief 无奇点 6 态四元数误差状态卡尔曼滤波器（ESKF，支持动态 dt 与静止 ZUPT 零速修正）
+ */
+
 #ifndef ALG_IMU_ESKF_H
 #define ALG_IMU_ESKF_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
-#include "alg_euler.h"
+#include "alg_attitude.h"
 #include "alg_matrix.h"
-#include "alg_quaternion.h"
 
-enum
+#ifdef __cplusplus
+extern "C"
 {
-  kEskfImuStateSize = 6U,
-  kEskfImuMeasSize = 3U,
-  kEskfImuInputSize = 3U,
-};
+#endif
 
-// 无奇点 6 态四元数误差状态卡尔曼滤波器（ESKF：q 表达名义姿态，δx = [δθ, δb]）
-typedef struct
-{
-  float dt;                                          // 采样周期（s）
-  float gravity;                                     // 重力加速度（m/s²）
-  uint8_t is_inited;                                 // 初始化标志
-  Quaternion q;                                      // 名义姿态四元数（机体系->世界系，ZYX FLU）
-  float gyro_bias[kEskfImuInputSize];                // 陀螺零偏估计（rad/s）
-  float corrected_gyro[kEskfImuInputSize];           // 扣偏后角速度（rad/s）
-  float p[kEskfImuStateSize * kEskfImuStateSize];    // 误差状态协方差 P（6x6）
-  float q_diag[kEskfImuStateSize];                   // 过程噪声 Q 对角线
-  float r_diag[kEskfImuMeasSize];                    // 加计观测噪声 R 对角线
-} ImuEskfObject;
+  enum
+  {
+    kEskfImuStateSize = 6U,
+    kEskfImuMeasSize = 3U,
+  };
 
-int8_t ImuEskfInit(ImuEskfObject *eskf, float dt, float gravity);
-void ImuEskfReset(ImuEskfObject *eskf);
-void ImuEskfSetQr(ImuEskfObject *eskf, const float q_diag[kEskfImuStateSize],
-                  const float r_diag[kEskfImuMeasSize]);
-void ImuEskfSetQuaternion(ImuEskfObject *eskf, Quaternion q);
-void ImuEskfSetEuler(ImuEskfObject *eskf, float roll, float pitch, float yaw);
-AlgMatrixStatus ImuEskfStep(ImuEskfObject *eskf,
-                            const float gyro[kEskfImuInputSize],
-                            const float accel[kEskfImuMeasSize]);
-AlgMatrixStatus ImuEskfUpdateZupt(ImuEskfObject *eskf,
-                                  const float gyro[kEskfImuInputSize],
-                                  float r_zupt);
-Quaternion ImuEskfGetQuaternion(const ImuEskfObject *eskf);
-void ImuEskfGetEuler(const ImuEskfObject *eskf, float *roll, float *pitch,
-                     float *yaw);
-void ImuEskfGetGyroBias(const ImuEskfObject *eskf,
-                        float bias[kEskfImuInputSize]);
-void ImuEskfGetBodyGyro(const ImuEskfObject *eskf,
-                        float body_gyro[kEskfImuInputSize]);
-void ImuEskfGetState(const ImuEskfObject *eskf, Euler *euler,
-                     EulerRate *euler_rate);
+  typedef struct
+  {
+    float dt;
+    float gravity;
+    Quaternion q;             // 名义姿态四元数（机体系 -> 世界系）
+    float gyro_bias[3];       // 陀螺零偏（rad/s）
+    float p[36];              // 6x6 误差状态协方差 [dtheta(3), dbias(3)]
+    float q_diag[6];          // 过程噪声对角线
+    float r_diag[3];          // 加速度计重力方向观测噪声对角线
+    float corrected_gyro[3];  // 去零偏角速度（rad/s）
+    float predicted_accel[3]; // 预测机体系重力比力（m/s^2）
+    float accel_norm_gate;    // 动态加计自适应门限（m/s^2）
+    bool initialized;
+  } ImuEskfObject;
+
+  bool ImuEskfInit(ImuEskfObject *eskf, float dt, float gravity, const float q_diag[6],
+                   const float r_diag[3]);
+  void ImuEskfReset(ImuEskfObject *eskf);
+  bool ImuEskfSetState(ImuEskfObject *eskf, Quaternion q, const float gyro_bias[3]);
+  bool ImuEskfSetEuler(ImuEskfObject *eskf, Euler euler, const float gyro_bias[3]);
+  bool ImuEskfSetQr(ImuEskfObject *eskf, const float q_diag[6], const float r_diag[3]);
+
+  /**
+ * @brief 执行一拍 ESKF 预测 + 加计观测更新（dt <= 0 时使用初始化默认 eskf->dt）
+ */
+  AlgMatrixStatus ImuEskfUpdate(ImuEskfObject *eskf, const float accel[3], const float gyro[3],
+                                float dt);
+
+  /**
+ * @brief 静止零速修正（ZUPT）：直接观测三轴陀螺零偏，使水平静止下 Yaw 零偏可观
+ */
+  AlgMatrixStatus ImuEskfUpdateZupt(ImuEskfObject *eskf, const float gyro[3], float zupt_r);
+
+  void ImuEskfGetState(const ImuEskfObject *eskf, Quaternion *q_out, Euler *euler_out,
+                       EulerRate *rate_out, float gyro_bias_out[3]);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // ALG_IMU_ESKF_H

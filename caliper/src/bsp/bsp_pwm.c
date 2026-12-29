@@ -1,114 +1,59 @@
 #include "bsp_pwm.h"
 
-#include "bsp_critical.h"
-#include "stm32h7xx_hal.h"
-#include "stm32h7xx_hal_tim.h"
+#include <math.h>
+#include <stddef.h>
 
-// PWM对象实例
-PwmObject g_pwm_object[kPwmChannelNbr] = {0};
-
-/**
- * @brief 获取已绑定PWM通道的对象实例索引
- * @param htim TIM句柄
- * @param channel 通道
- * @return PWM对象实例索引，0xFF表示未找到或无效
- */
-uint8_t PwmIndex(TIM_HandleTypeDef *htim, uint32_t channel)
+static bool BspPwmChannelValid(const BspPwmChannel *ch)
 {
-  if (htim == NULL)
-  {
-    return 0xFFU;
-  }
-  for (uint8_t i = 0U; i < (uint8_t)kPwmChannelNbr; ++i)
-  {
-    if (g_pwm_object[i].htim == htim && g_pwm_object[i].channel == channel)
-    {
-      return i;
-    }
-  }
-  return 0xFFU;
+  return (ch != NULL && ch->htim != NULL && ch->htim->Instance != NULL);
 }
 
-static uint8_t PwmFindOrAllocIndex(TIM_HandleTypeDef *htim, uint32_t channel)
+bool BspPwmStart(const BspPwmChannel *ch)
 {
-  if (htim == NULL)
+  if (!BspPwmChannelValid(ch))
   {
-    return 0xFFU;
+    return false;
   }
-  uint32_t primask = BspEnterCritical();
-  uint8_t empty_index = 0xFFU;
-  for (uint8_t i = 0U; i < (uint8_t)kPwmChannelNbr; ++i)
-  {
-    if (g_pwm_object[i].htim == htim && g_pwm_object[i].channel == channel)
-    {
-      BspExitCritical(primask);
-      return i;
-    }
-    if (empty_index == 0xFFU && g_pwm_object[i].htim == NULL)
-    {
-      empty_index = i;
-    }
-  }
-  if (empty_index != 0xFFU)
-  {
-    g_pwm_object[empty_index].htim = htim;
-    g_pwm_object[empty_index].channel = channel;
-  }
-  BspExitCritical(primask);
-  return empty_index;
+  __HAL_TIM_SET_COMPARE(ch->htim, ch->channel, 0U);
+  return HAL_TIM_PWM_Start(ch->htim, ch->channel) == HAL_OK;
 }
 
-/**
- * @brief PWM通道初始化
- * @param htim TIM句柄
- * @param channel 通道
- */
-void PwmInit(TIM_HandleTypeDef *htim, uint32_t channel)
+void BspPwmStop(const BspPwmChannel *ch)
 {
-  uint32_t index = PwmFindOrAllocIndex(htim, channel);
-  if (index == 0xFFU)
+  if (!BspPwmChannelValid(ch))
   {
     return;
   }
-
-  g_pwm_object[index].htim = htim;
-  g_pwm_object[index].channel = channel;
-  g_pwm_object[index].arr = __HAL_TIM_GET_AUTORELOAD(htim);
-  if (g_pwm_object[index].arr == 0U)
-  {
-    g_pwm_object[index].arr = 20000U;
-  }
-  g_pwm_object[index].ccr = 0U;
-  g_pwm_object[index].duty_ratio = 0.0f;
-  (void)HAL_TIM_PWM_Start(htim, channel);
+  __HAL_TIM_SET_COMPARE(ch->htim, ch->channel, 0U);
+  (void)HAL_TIM_PWM_Stop(ch->htim, ch->channel);
 }
 
-/**
- * @brief 设置PWM占空比
- * @param htim TIM句柄
- * @param channel 通道
- * @param duty_ratio 占空比
- */
-void PwmSetDutyRatio(TIM_HandleTypeDef *htim, uint32_t channel,
-                     float duty_ratio)
+bool BspPwmSetDuty(const BspPwmChannel *ch, float duty_ratio)
 {
-  uint32_t index = PwmIndex(htim, channel);
-  if (index == 0xFFU)
+  if (!BspPwmChannelValid(ch))
   {
-    return;
+    return false;
   }
 
-  if (duty_ratio < 0.0f)
+  if (!isfinite(duty_ratio) || duty_ratio <= 0.0f)
   {
-    duty_ratio = 0.0f;
-  }
-  else if (duty_ratio > 1.0f)
-  {
-    duty_ratio = 1.0f;
+    __HAL_TIM_SET_COMPARE(ch->htim, ch->channel, 0U);
+    return isfinite(duty_ratio);
   }
 
-  g_pwm_object[index].duty_ratio = duty_ratio;
-  g_pwm_object[index].ccr =
-      (uint32_t)((float)g_pwm_object[index].arr * duty_ratio);
-  __HAL_TIM_SET_COMPARE(htim, channel, g_pwm_object[index].ccr);
+  uint32_t arr = __HAL_TIM_GET_AUTORELOAD(ch->htim);
+  if (duty_ratio >= 1.0f)
+  {
+    // PWM Mode 1 下 CCR = ARR + 1 可消除每周期 1 tick 的掉零毛刺，实现真 100% 占空比
+    __HAL_TIM_SET_COMPARE(ch->htim, ch->channel, arr + 1U);
+    return true;
+  }
+
+  uint32_t ccr = (uint32_t)(((float)(arr + 1U) * duty_ratio) + 0.5f);
+  if (ccr > arr)
+  {
+    ccr = arr;
+  }
+  __HAL_TIM_SET_COMPARE(ch->htim, ch->channel, ccr);
+  return true;
 }

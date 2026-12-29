@@ -1,10 +1,3 @@
-/**
- * @file app_config.c
- * @brief 机器人配置及初始化实现
- * @attention
- * 本文件与 app_robot.c、app_protocol.h/.c 平级，按机器人需求配置设备和算法。
- */
-
 #include "app_config.h"
 
 #include <stddef.h>
@@ -12,6 +5,8 @@
 #include "app_protocol.h"
 #include "app_referee.h"
 #include "board_config.h"
+#include "bsp_spi.h"
+#include "dev_peripheral.h"
 
 const AppRobotConfig g_app_robot_config = {
     .board_role = kAppBoardSingle,
@@ -21,19 +16,26 @@ const AppRobotConfig g_app_robot_config = {
 };
 
 const AppTaskConfig g_app_task_config = {
-    .manager_period_ms = 10U,
+    .supervisor_period_ms = 5U,
     .gimbal_period_ms = 1U,
     .chassis_period_ms = 1U,
     .shoot_period_ms = 1U,
+    .comm_max_wait_ms = 10U,
+    .iwdg_timeout_ms = 500U,
+    .heartbeat_timeout_ms = 100U,
 };
 
 const AppCommunicationConfig g_app_communication_config = {
-    .remote_huart = NULL,
-    .host_huart = NULL,
-    .vision_huart = &huart10,
-    .referee_rx_huart = NULL,
-    .referee_tx_huart = NULL,
-    .board_link_hfdcan = NULL,
+    .enable_remote = false,
+    .remote_uart_id = kBspUart5,
+    .enable_referee = false,
+    .referee_uart_id = kBspUart1,
+    .enable_seria = false,
+    .seria_uart_id = kBspUart7,
+    .enable_vision = true,
+    .vision_uart_id = kBspUart10,
+    .enable_board_link = false,
+    .board_link_can_id = kBspFdcan3,
 };
 
 const AppChassisConfig g_app_chassis_config = {
@@ -58,16 +60,69 @@ const AppShootConfig g_app_shoot_config = {
     .max_frequency = 0.0f,
 };
 
-/**
- * @brief 初始化设备及通信，在外设初始化后调用一次
- */
+static UART_HandleTypeDef *AppResolveUartHandle(BspUartId id)
+{
+  switch (id)
+  {
+  case kBspUart1:
+    return &huart1;
+  case kBspUart2:
+    return &huart2;
+  case kBspUart3:
+    return &huart3;
+  case kBspUart5:
+    return &huart5;
+  case kBspUart7:
+    return &huart7;
+  case kBspUart10:
+    return &huart10;
+  default:
+    return NULL;
+  }
+}
+
+static FDCAN_HandleTypeDef *AppResolveFdcanHandle(BspFdcanId id)
+{
+  switch (id)
+  {
+  case kBspFdcan1:
+    return &hfdcan1;
+  case kBspFdcan2:
+    return &hfdcan2;
+  case kBspFdcan3:
+    return &hfdcan3;
+  default:
+    return NULL;
+  }
+}
+
 void AppConfigInit(void)
 {
-  VisionProtocolInit();
-  if (g_app_communication_config.referee_rx_huart != NULL ||
-      g_app_communication_config.referee_tx_huart != NULL)
+  PeripheralManagerInit();
+  (void)BspSpiInit(&hspi2);
+
+  if (g_app_communication_config.enable_vision)
   {
-    RefereeInit(&g_referee, g_app_communication_config.referee_rx_huart,
-                g_app_communication_config.referee_tx_huart);
+    UART_HandleTypeDef *huart = AppResolveUartHandle(g_app_communication_config.vision_uart_id);
+    BspUartPort *port = BspUartInit(g_app_communication_config.vision_uart_id, huart, NULL, NULL);
+    (void)VisionProtocolInit(port);
+  }
+  else
+  {
+    (void)VisionProtocolInit(NULL);
+  }
+
+  if (g_app_communication_config.enable_referee)
+  {
+    UART_HandleTypeDef *huart = AppResolveUartHandle(g_app_communication_config.referee_uart_id);
+    BspUartPort *port = BspUartInit(g_app_communication_config.referee_uart_id, huart, NULL, NULL);
+    (void)RefereeInit(&g_referee, port, port);
+  }
+
+  if (g_app_communication_config.enable_board_link)
+  {
+    FDCAN_HandleTypeDef *hfdcan =
+        AppResolveFdcanHandle(g_app_communication_config.board_link_can_id);
+    (void)BspFdcanInit(g_app_communication_config.board_link_can_id, hfdcan);
   }
 }

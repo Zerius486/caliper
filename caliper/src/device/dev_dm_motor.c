@@ -1,986 +1,663 @@
 #include "dev_dm_motor.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <string.h>
 
-#include "alg_conversion.h"
-#include "bsp_critical.h"
-#include "stm32h7xx_hal.h"
+#include "bsp_time.h"
 
-static bool DmMotorGuardEnableHook(void *device_ptr)
+enum
 {
-  DmMotor *motor = (DmMotor *)device_ptr;
-  if (motor == NULL)
+  kDmCanMaxStdId = 0x7FFU,
+  kDmServiceProbePeriodMs = 20U,
+  kDmServiceDisablePeriodMs = 20U,
+  kDmServiceEnableRetryMs = 50U,
+  kDmServiceClearRetryMs = 100U,
+};
+
+static const float kDmKpMin = 0.0f;
+static const float kDmKpMax = 500.0f;
+static const float kDmKdMin = 0.0f;
+static const float kDmKdMax = 5.0f;
+static const float kDmCurrentUnitsMax = 10000.0f;
+
+static const DmMotorLimits s_dm_default_limits[] = {
+    [kDmMotorTypeNone] = {0.0f, 0.0f, 0.0f},      [kDmMotorTypeJ4310] = {12.5f, 30.0f, 10.0f},
+    [kDmMotorTypeJ4340] = {12.5f, 8.0f, 28.0f},   [kDmMotorTypeJ6248P] = {12.5f, 20.0f, 120.0f},
+    [kDmMotorTypeJ8009P] = {12.5f, 45.0f, 54.0f}, [kDmMotorTypeJ10010L] = {12.5f, 25.0f, 200.0f},
+};
+
+static bool DmLimitsValid(const DmMotorLimits *limits)
+{
+  return limits != NULL && isfinite(limits->position_max) && limits->position_max > 0.0f &&
+         isfinite(limits->velocity_max) && limits->velocity_max > 0.0f &&
+         isfinite(limits->torque_max) && limits->torque_max > 0.0f;
+}
+
+static bool DmModeValid(DmMotorMode mode)
+{
+  return mode == kDmMotorModeMit || mode == kDmMotorModePositionVelocity ||
+         mode == kDmMotorModeVelocity || mode == kDmMotorModeForcePosition;
+}
+
+static float DmClampFloat(float value, float min_val, float max_val)
+{
+  if (!isfinite(value))
   {
-    return false;
+    return 0.0f;
   }
-  uint32_t primask = BspEnterCritical();
-  motor->state.is_enabled = true;
-  BspExitCritical(primask);
-  return true;
-}
-
-static void DmMotorGuardDisableHook(void *device_ptr)
-{
-  DmMotor *motor = (DmMotor *)device_ptr;
-  if (motor == NULL)
+  if (value < min_val)
   {
-    return;
+    return min_val;
   }
-  uint32_t primask = BspEnterCritical();
-  motor->state.is_enabled = false;
-  motor->state.given_omega = 0.0f;
-  motor->state.given_torque = 0.0f;
-  motor->state.kp = 0.0f;
-  motor->state.kd = 0.0f;
-  BspExitCritical(primask);
-}
-
-static void DmMotorGuardResyncHook(void *device_ptr)
-{
-  DmMotor *motor = (DmMotor *)device_ptr;
-  if (motor == NULL)
+  if (value > max_val)
   {
-    return;
+    return max_val;
   }
-  uint32_t primask = BspEnterCritical();
-  motor->state.is_enabled = false;
-  motor->state.given_omega = 0.0f;
-  motor->state.given_torque = 0.0f;
-  motor->state.kp = 0.0f;
-  motor->state.kd = 0.0f;
-  motor->state.wraps = 0;
-  motor->state.raw_angle = 0.0f;
-  motor->state.previous_raw_angle = 0.0f;
-  motor->state.continuous_angle = 0.0;
-  motor->state.angle = 0.0f;
-  motor->state.angle_initialized = false;
-  BspExitCritical(primask);
+  return value;
 }
 
-static void DmMotorGuardOfflineHook(void *device_ptr)
+static uint16_t DmFloatToUint(float value, float x_min, float x_max, uint8_t bits)
 {
-  DmMotorGuardResyncHook(device_ptr);
-}
-
-/**
- * @brief 将浮点物理量映射为指定bit宽度的无符号整数
- * @param value 输入物理量
- * @param min 物理量下限
- * @param max 物理量上限
- * @param bits 目标整数位宽
- * @return 映射后的整数值
- */
-static uint16_t DmMotorFloatToUint(float value, float min, float max,
-                                   uint8_t bits)
-{
-  float span = max - min;
-  if (!isfinite(span) || span <= 0.0f)
+  float clamped = DmClampFloat(value, x_min, x_max);
+  float span = x_max - x_min;
+  if (!(span > 0.0f))
   {
     return 0U;
   }
-  if (!isfinite(value))
-  {
-    value = (min <= 0.0f && max >= 0.0f) ? 0.0f : min;
-  }
-  value = MathClamp(value, min, max);
   uint32_t max_int = (1UL << bits) - 1UL;
-  float scaled = (value - min) * (float)max_int / span + 0.5f;
-  uint32_t quantized = (scaled > 0.0f) ? (uint32_t)scaled : 0UL;
-  if (quantized > max_int)
+  float scaled = ((clamped - x_min) * (float)max_int) / span;
+  int32_t rounded = (int32_t)(scaled + 0.5f);
+  if (rounded < 0)
   {
-    quantized = max_int;
+    rounded = 0;
   }
-  return (uint16_t)quantized;
-}
-
-/**
- * @brief 将无符号整数反映射为浮点物理量
- * @param value 输入整数值
- * @param min 物理量下限
- * @param max 物理量上限
- * @param bits 输入整数位宽
- * @return 反映射后的物理量
- */
-static float DmMotorUintToFloat(uint16_t value, float min, float max,
-                                uint8_t bits)
-{
-  float span = max - min;
-  uint32_t max_int = (1UL << bits) - 1UL;
-  return (float)value * span / (float)max_int + min;
-}
-
-/**
- * @brief 按达妙普通模式协议打包float
- * @param value 输入浮点数
- * @param tx_data 输出数据缓冲区，长度至少4字节
- */
-static void DmMotorPackFloat(float value, uint8_t tx_data[4])
-{
-  union
+  if ((uint32_t)rounded > max_int)
   {
-    float value;
-    uint8_t bytes[4];
-  } converter = {.value = value};
-
-  tx_data[0] = converter.bytes[0];
-  tx_data[1] = converter.bytes[1];
-  tx_data[2] = converter.bytes[2];
-  tx_data[3] = converter.bytes[3];
+    rounded = (int32_t)max_int;
+  }
+  return (uint16_t)rounded;
 }
 
-static float DmMotorReadTorqueMax(const DmMotor *motor)
+static float DmUintToFloat(uint16_t x_int, float x_min, float x_max, uint8_t bits)
 {
+  uint32_t max_int = (1UL << bits) - 1UL;
+  return ((float)x_int) * (x_max - x_min) / (float)max_int + x_min;
+}
+
+static void DmResetUnwrapLocked(DmMotor *motor)
+{
+  motor->angle_initialized = false;
+  motor->wraps = 0;
+  motor->prev_raw_angle_rad = 0.0f;
+  motor->continuous_angle_rad = 0.0;
+}
+
+static void DmGuardDisableHook(void *device_ptr)
+{
+  DmMotor *motor = (DmMotor *)device_ptr;
   if (motor == NULL)
   {
-    return 0.0f;
+    return;
   }
-  uint32_t primask = BspEnterCritical();
-  float torque_max = motor->limits.torque_max;
-  BspExitCritical(primask);
-  return (isfinite(torque_max) && torque_max > 0.0f) ? torque_max : 0.0f;
+  motor->driver_enabled = false;
+  motor->has_cmd_tx = false;
 }
 
-/**
- * @brief 将J4310目标力矩转换为电流单位值（保留兼容）
- * @param torque_nm 目标力矩（Nm）
- * @return 电流单位值
- */
-float DmMotorTorqueToCurrentUnits(float torque_nm)
+static void DmGuardOfflineHook(void *device_ptr)
 {
-  if (!isfinite(torque_nm))
+  DmMotor *motor = (DmMotor *)device_ptr;
+  if (motor == NULL)
   {
-    return 0.0f;
+    return;
   }
-  float torque = MathClamp(torque_nm, kDmMotorTorqueMin, kDmMotorTorqueMax);
-  return torque * kDmMotorCurrentUnitsMax / kDmMotorTorqueMax;
+  motor->driver_enabled = false;
+  motor->has_cmd_tx = false;
+  DmResetUnwrapLocked(motor);
 }
 
-/**
- * @brief 将J4310电流单位值转换为估计力矩（保留兼容）
- * @param current_units 电流单位值
- * @return 估计力矩（Nm）
- */
-float DmMotorCurrentUnitsToTorque(float current_units)
+static void DmGuardResyncHook(void *device_ptr)
 {
-  if (!isfinite(current_units))
+  DmMotor *motor = (DmMotor *)device_ptr;
+  if (motor == NULL)
   {
-    return 0.0f;
+    return;
   }
-  float current = MathClamp(current_units, -kDmMotorCurrentUnitsMax,
-                            kDmMotorCurrentUnitsMax);
-  return current * kDmMotorTorqueMax / kDmMotorCurrentUnitsMax;
+  DmResetUnwrapLocked(motor);
 }
 
-/**
- * @brief 按电机实例 torque_max 将目标力矩换算为电流单位值（[-10000, 10000]）
- * @param motor 达妙电机对象指针
- * @param torque_nm 目标力矩（Nm）
- * @return 电流单位值，参数或量程无效时返回 0.0f
- */
-float DmMotorTorqueToCurrentUnitsFor(const DmMotor *motor, float torque_nm)
+static const PeripheralOps s_dm_peripheral_ops = {
+    .on_disable = DmGuardDisableHook,
+    .on_offline = DmGuardOfflineHook,
+    .on_resync = DmGuardResyncHook,
+    .on_reconnect_probe = NULL,
+};
+
+static void DmBusRxTrampoline(uint32_t std_id, const uint8_t *data, uint8_t dlc, void *ctx)
 {
-  float torque_max = DmMotorReadTorqueMax(motor);
-  if (torque_max <= 0.0f || !isfinite(torque_nm))
+  (void)std_id;
+  DmMotor *motor = (DmMotor *)ctx;
+  if (motor == NULL || data == NULL || dlc < 8U)
   {
-    return 0.0f;
+    return;
   }
-  float torque = MathClamp(torque_nm, -torque_max, torque_max);
-  return torque * kDmMotorCurrentUnitsMax / torque_max;
+  // 达妙协议字节 0 低 4 位为电机 ID 低 4 位，支持多个电机共享同一 Master ID
+  if ((data[0] & 0x0FU) != (uint8_t)(motor->tx_id & 0x0FU))
+  {
+    return;
+  }
+  DmMotorProcessFrame(motor, data, BspGetTickMs());
 }
 
-/**
- * @brief 按电机实例 torque_max 将电流单位值换算为力矩（Nm）
- * @param motor 达妙电机对象指针
- * @param current_units 电流单位值
- * @return 估计力矩（Nm），参数或量程无效时返回 0.0f
- */
-float DmMotorCurrentUnitsToTorqueFor(const DmMotor *motor, float current_units)
-{
-  float torque_max = DmMotorReadTorqueMax(motor);
-  if (torque_max <= 0.0f || !isfinite(current_units))
-  {
-    return 0.0f;
-  }
-  float current = MathClamp(current_units, -kDmMotorCurrentUnitsMax,
-                            kDmMotorCurrentUnitsMax);
-  return current * torque_max / kDmMotorCurrentUnitsMax;
-}
-
-/**
- * @brief 判断达妙电机反馈错误码是否属于故障态（仅 0x00=失能、0x01=使能 为正常态）
- * @param error_code 反馈帧高 4 位 ERR
- * @return true 属于故障态（覆盖 0x02~0x07 编码器/识别错误及 >=0x08 硬件故障）
- */
 bool DmMotorErrorIsFault(uint8_t error_code)
 {
   return error_code > (uint8_t)kDmMotorErrorEnabled;
 }
 
-/**
- * @brief 获取当前控制模式对应的发送CAN ID
- * @param motor 达妙电机对象指针
- * @return 发送CAN ID，参数无效时返回0
- */
-uint32_t DmMotorTxId(const DmMotor *motor)
+bool DmMotorGetDefaultLimits(DmMotorType type, DmMotorLimits *out)
+{
+  if (out == NULL || type == kDmMotorTypeNone ||
+      (size_t)type >= (sizeof(s_dm_default_limits) / sizeof(s_dm_default_limits[0])))
+  {
+    return false;
+  }
+  *out = s_dm_default_limits[type];
+  return true;
+}
+
+bool DmMotorInit(DmMotor *motor, const DmMotorConfig *cfg)
+{
+  if (motor == NULL || cfg == NULL || !DmModeValid(cfg->mode))
+  {
+    return false;
+  }
+
+  DmMotorLimits limits = {0};
+  if (cfg->limits != NULL)
+  {
+    if (!DmLimitsValid(cfg->limits))
+    {
+      return false;
+    }
+    limits = *cfg->limits;
+  }
+  else if (!DmMotorGetDefaultLimits(cfg->type, &limits))
+  {
+    return false;
+  }
+
+  uint32_t full_tx_id = cfg->tx_id + (uint32_t)cfg->mode;
+  if (full_tx_id > (uint32_t)kDmCanMaxStdId || cfg->master_id > (uint32_t)kDmCanMaxStdId)
+  {
+    return false;
+  }
+
+  memset(motor, 0, sizeof(*motor));
+  motor->bus = cfg->bus;
+  motor->type = cfg->type;
+  motor->mode = cfg->mode;
+  motor->limits = limits;
+  motor->tx_id = cfg->tx_id;
+  motor->master_id = cfg->master_id;
+  motor->direction = (cfg->direction < 0) ? -1 : 1;
+
+  PeripheralGuardInit(&motor->guard, (cfg->name != NULL) ? cfg->name : "dm_motor",
+                      kPeripheralTypeMotorDm, cfg->timeout_ms, motor, &s_dm_peripheral_ops);
+
+  if (motor->bus != NULL)
+  {
+    if (!BspFdcanRegisterRx(motor->bus, motor->master_id, 0x7FFU, DmBusRxTrampoline, motor))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+void DmMotorDeinit(DmMotor *motor)
 {
   if (motor == NULL)
   {
-    return 0U;
+    return;
   }
-  return motor->state.id + (uint32_t)motor->mode;
+  if (motor->bus != NULL)
+  {
+    (void)BspFdcanUnregisterRx(motor->bus, DmBusRxTrampoline, motor);
+  }
+  (void)PeripheralGuardDisable(&motor->guard);
+  (void)PeripheralManagerUnregister(&motor->guard);
 }
 
-/**
- * @brief 查询达妙电机型号对应的默认协议量程（PMAX/VMAX/TMAX）
- * @param type 达妙电机型号
- * @param out 输出量程指针
- * @return true 型号受支持且已写入 out; false out 为空或型号未知/未指定
- */
-bool DmMotorGetDefaultLimits(DmMotorType type, DmMotorLimits *out)
-{
-  if (out == NULL)
-  {
-    return false;
-  }
-
-  switch (type)
-  {
-  case kDmMotorTypeJ4310:
-    out->position_max = kDmMotorPositionMax;
-    out->velocity_max = kDmMotorVelocityMax;
-    out->torque_max = kDmMotorTorqueMax;
-    return true;
-  case kDmMotorTypeJ4340:
-    out->position_max = kDmMotorJ4340PositionMax;
-    out->velocity_max = kDmMotorJ4340VelocityMax;
-    out->torque_max = kDmMotorJ4340TorqueMax;
-    return true;
-  case kDmMotorTypeJ6248P:
-    out->position_max = kDmMotorJ6248PPositionMax;
-    out->velocity_max = kDmMotorJ6248PVelocityMax;
-    out->torque_max = kDmMotorJ6248PTorqueMax;
-    return true;
-  case kDmMotorTypeJ8009P:
-    out->position_max = kDmMotorJ8009PPositionMax;
-    out->velocity_max = kDmMotorJ8009PVelocityMax;
-    out->torque_max = kDmMotorJ8009PTorqueMax;
-    return true;
-  case kDmMotorTypeJ10010L:
-    out->position_max = kDmMotorJ10010LPositionMax;
-    out->velocity_max = kDmMotorJ10010LVelocityMax;
-    out->torque_max = kDmMotorJ10010LTorqueMax;
-    return true;
-  case kDmMotorTypeNone:
-  default:
-    return false;
-  }
-}
-
-/**
- * @brief 原子更新达妙电机协议量程（PMAX/VMAX/TMAX）
- * @note 若 position_max 发生变化，自动重置多圈展开状态以防跨圈周期错乱。
- * @param motor 达妙电机对象指针
- * @param limits 新量程指针（三项均须有限且 > 0）
- * @return true 更新成功; false 参数无效
- */
 bool DmMotorSetLimits(DmMotor *motor, const DmMotorLimits *limits)
 {
-  if (motor == NULL || limits == NULL ||
-      !isfinite(limits->position_max) || limits->position_max <= 0.0f ||
-      !isfinite(limits->velocity_max) || limits->velocity_max <= 0.0f ||
-      !isfinite(limits->torque_max) || limits->torque_max <= 0.0f)
+  if (motor == NULL || !DmLimitsValid(limits))
   {
     return false;
   }
-
-  uint32_t primask = BspEnterCritical();
+  uint32_t saved = BspEnterCritical();
   bool pos_changed = (motor->limits.position_max != limits->position_max);
   motor->limits = *limits;
   if (pos_changed)
   {
-    motor->state.wraps = 0;
-    motor->state.raw_angle = 0.0f;
-    motor->state.previous_raw_angle = 0.0f;
-    motor->state.continuous_angle = 0.0;
-    motor->state.angle = 0.0f;
-    motor->state.angle_initialized = false;
+    DmResetUnwrapLocked(motor);
   }
-  BspExitCritical(primask);
+  BspExitCritical(saved);
   return true;
 }
 
-/**
- * @brief 初始化达妙电机对象
- * @param motor 达妙电机对象指针
- * @param type 电机类型
- * @param mode 控制模式
- * @param id 电机发送ID
- * @param master_id 电机反馈ID
- */
-void DmMotorInit(DmMotor *motor, DmMotorType type, DmMotorMode mode,
-                 uint32_t id, uint32_t master_id)
-{
-  if (motor == NULL)
-  {
-    return;
-  }
-
-  memset(motor, 0, sizeof(*motor));
-  motor->type = type;
-  motor->mode = mode;
-  motor->direction = 1;
-  motor->state.id = id;
-  motor->state.master_id = master_id;
-  motor->state.velocity_limit = kDmForcePositionDefaultVelocityLimit;
-  motor->state.current_limit = (uint16_t)kDmMotorCurrentUnitsMax;
-
-  if (!DmMotorGetDefaultLimits(type, &motor->limits))
-  {
-    motor->limits.position_max = kDmMotorPositionMax;
-    motor->limits.velocity_max = kDmMotorVelocityMax;
-    motor->limits.torque_max = kDmMotorTorqueMax;
-  }
-
-  PeripheralOps ops = {
-      .on_enable = DmMotorGuardEnableHook,
-      .on_disable = DmMotorGuardDisableHook,
-      .on_offline = DmMotorGuardOfflineHook,
-      .on_resync = DmMotorGuardResyncHook,
-      .on_clear_fault = NULL,
-      .on_reconnect_probe = NULL,
-  };
-  PeripheralGuardInit(&motor->guard, "dm_motor", kPeripheralTypeMotorDm,
-                      kPeripheralDefaultTimeoutMotorMs, motor, &ops);
-}
-
-/**
- * @brief 设置达妙电机方向标志（+1 正向，-1 反向）
- * @param motor 达妙电机对象指针
- * @param direction 方向标志（>=0 视为 +1，<0 视为 -1）
- */
-void DmMotorSetDirection(DmMotor *motor, int8_t direction)
-{
-  if (motor == NULL)
-  {
-    return;
-  }
-  int8_t normalized = (direction < 0) ? -1 : 1;
-  uint32_t primask = BspEnterCritical();
-  if (motor->direction != normalized)
-  {
-    motor->direction = normalized;
-    motor->state.wraps = 0;
-    motor->state.raw_angle = 0.0f;
-    motor->state.previous_raw_angle = 0.0f;
-    motor->state.continuous_angle = 0.0;
-    motor->state.angle = 0.0f;
-    motor->state.angle_initialized = false;
-  }
-  BspExitCritical(primask);
-}
-
-/**
- * @brief 获取达妙电机反馈状态的原子快照（线程/ISR安全）
- * @param motor 达妙电机对象指针
- * @param out 输出快照指针
- * @return true 读取成功; false 参数为空
- */
-bool DmMotorGetSnapshot(const DmMotor *motor, DmMotorSnapshot *out)
-{
-  if (motor == NULL || out == NULL)
-  {
-    return false;
-  }
-  uint32_t primask = BspEnterCritical();
-  out->raw_angle = motor->state.raw_angle;
-  out->continuous_angle = motor->state.continuous_angle;
-  out->angle = motor->state.angle;
-  out->omega = motor->state.omega;
-  out->torque = motor->state.torque;
-  out->temperature_mos = motor->state.temperature_mos;
-  out->temperature_rotor = motor->state.temperature_rotor;
-  out->wraps = motor->state.wraps;
-  out->error_code = motor->state.error_code;
-  out->angle_initialized = motor->state.angle_initialized;
-  out->is_enabled = motor->state.is_enabled;
-  out->guard_state = motor->guard.state;
-  BspExitCritical(primask);
-  return true;
-}
-
-/**
- * @brief 重置达妙电机多圈展开状态（离线重连或重设零点后调用）
- * @param motor 达妙电机对象指针
- */
 void DmMotorResetUnwrap(DmMotor *motor)
 {
   if (motor == NULL)
   {
     return;
   }
-  uint32_t primask = BspEnterCritical();
-  motor->state.wraps = 0;
-  motor->state.raw_angle = 0.0f;
-  motor->state.previous_raw_angle = 0.0f;
-  motor->state.continuous_angle = 0.0;
-  motor->state.angle = 0.0f;
-  motor->state.angle_initialized = false;
-  BspExitCritical(primask);
+  uint32_t saved = BspEnterCritical();
+  DmResetUnwrapLocked(motor);
+  BspExitCritical(saved);
 }
 
-/**
- * @brief 更新达妙电机反馈数据并按协议跨度 (2 * position_max) 做多圈展开
- * @param motor 达妙电机对象指针
- * @param rx_data CAN反馈数据，长度8字节
- */
-void DmMotorUpdate(DmMotor *motor, const uint8_t rx_data[8])
+uint32_t DmMotorTxId(const DmMotor *motor)
+{
+  if (motor == NULL)
+  {
+    return 0U;
+  }
+  return motor->tx_id + (uint32_t)motor->mode;
+}
+
+float DmMotorTorqueToCurrentUnits(const DmMotor *motor, float torque_nm)
+{
+  if (motor == NULL || !isfinite(torque_nm) || !(motor->limits.torque_max > 0.0f))
+  {
+    return 0.0f;
+  }
+  float clamped = DmClampFloat(torque_nm, -motor->limits.torque_max, motor->limits.torque_max);
+  return (clamped / motor->limits.torque_max) * kDmCurrentUnitsMax;
+}
+
+float DmMotorCurrentUnitsToTorque(const DmMotor *motor, float current_units)
+{
+  if (motor == NULL || !isfinite(current_units) || !(motor->limits.torque_max > 0.0f))
+  {
+    return 0.0f;
+  }
+  float clamped = DmClampFloat(current_units, -kDmCurrentUnitsMax, kDmCurrentUnitsMax);
+  return (clamped / kDmCurrentUnitsMax) * motor->limits.torque_max;
+}
+
+void DmMotorProcessFrame(DmMotor *motor, const uint8_t rx_data[8], uint32_t now_ms)
 {
   if (motor == NULL || rx_data == NULL)
   {
     return;
   }
 
-  uint16_t position =
-      (uint16_t)(((uint16_t)rx_data[1] << 8) | (uint16_t)rx_data[2]);
-  uint16_t velocity =
-      (uint16_t)(((uint16_t)rx_data[3] << 4) | ((uint16_t)rx_data[4] >> 4));
-  uint16_t torque =
-      (uint16_t)((((uint16_t)rx_data[4] & 0x0FU) << 8) | (uint16_t)rx_data[5]);
+  uint8_t err = (uint8_t)((rx_data[0] >> 4U) & 0x0FU);
+  uint16_t raw_pos = (uint16_t)(((uint16_t)rx_data[1] << 8U) | rx_data[2]);
+  uint16_t raw_vel = (uint16_t)(((uint16_t)rx_data[3] << 4U) | (rx_data[4] >> 4U));
+  uint16_t raw_trq = (uint16_t)((((uint16_t)rx_data[4] & 0x0FU) << 8U) | rx_data[5]);
+  float t_mos = (float)rx_data[6];
+  float t_rotor = (float)rx_data[7];
 
-  uint8_t error_code = (uint8_t)(rx_data[0] >> 4);
-  float temp_mos = (float)rx_data[6];
-  float temp_rotor = (float)rx_data[7];
+  DmMotorLimits lim = motor->limits;
+  float dir = (float)motor->direction;
+  float pos_rad = dir * DmUintToFloat(raw_pos, -lim.position_max, lim.position_max, 16U);
+  float vel_rad_s = dir * DmUintToFloat(raw_vel, -lim.velocity_max, lim.velocity_max, 12U);
+  float trq_nm = dir * DmUintToFloat(raw_trq, -lim.torque_max, lim.torque_max, 12U);
 
-  uint32_t primask = BspEnterCritical();
-  int8_t direction = motor->direction;
-  float half_span = motor->limits.position_max;
-  float vel_max = motor->limits.velocity_max;
-  float torque_max = motor->limits.torque_max;
-  BspExitCritical(primask);
+  // 先刷新守护（若刚从 Offline 恢复则先执行 on_resync 清多圈，再以当前帧初始化基准）
+  PeripheralGuardFeed(&motor->guard, now_ms);
 
-  float dir = (direction < 0) ? -1.0f : 1.0f;
-  float raw_angle =
-      dir * DmMotorUintToFloat(position, -half_span, half_span, 16);
-  float omega = dir * DmMotorUintToFloat(velocity, -vel_max, vel_max, 12);
-  float torque_f =
-      dir * DmMotorUintToFloat(torque, -torque_max, torque_max, 12);
-
-  // 刷新通信心跳
-  PeripheralGuardFeed(&motor->guard, HAL_GetTick());
-
-  // 故障码联动状态机（达妙协议：仅 0x00=失能、0x01=使能 正常；0x02~0x07 识别/编码器错误及 >=0x08 硬件故障均为故障）
-  if (DmMotorErrorIsFault(error_code))
+  BspSeqlockWriteBegin(&motor->seq);
+  if (!motor->angle_initialized)
   {
-    primask = BspEnterCritical();
-    motor->state.error_code = error_code;
-    motor->state.temperature_mos = temp_mos;
-    motor->state.temperature_rotor = temp_rotor;
-    BspExitCritical(primask);
-    PeripheralGuardTriggerFault(&motor->guard, error_code);
-    // 故障帧不更新有效速度/力矩与多圈展开计数，避免坏帧污染状态
-    return;
+    motor->prev_raw_angle_rad = pos_rad;
+    motor->wraps = 0;
+    motor->continuous_angle_rad = (double)pos_rad;
+    motor->angle_initialized = true;
   }
-  else if (PeripheralIsFault(&motor->guard))
+  else
   {
-    PeripheralGuardClearFault(&motor->guard);
-  }
-  if (error_code == 0x00U && PeripheralIsEnabled(&motor->guard))
-  {
-    (void)PeripheralGuardDisable(&motor->guard);
-  }
-
-  bool angle_valid = isfinite(half_span) && half_span > 0.0f &&
-                     isfinite(raw_angle) && raw_angle >= -half_span &&
-                     raw_angle <= half_span;
-
-  primask = BspEnterCritical();
-  motor->state.error_code = error_code;
-  motor->state.omega = omega;
-  motor->state.torque = torque_f;
-  motor->state.temperature_mos = temp_mos;
-  motor->state.temperature_rotor = temp_rotor;
-  if (angle_valid)
-  {
-    motor->state.raw_angle = raw_angle;
-    if (!motor->state.angle_initialized)
+    float delta = pos_rad - motor->prev_raw_angle_rad;
+    if (delta > lim.position_max)
     {
-      motor->state.wraps = 0;
-      motor->state.previous_raw_angle = raw_angle;
-      motor->state.continuous_angle = (double)raw_angle;
-      motor->state.angle_initialized = true;
+      motor->wraps--;
     }
-    else
+    else if (delta < -lim.position_max)
     {
-      double span = 2.0 * (double)half_span;
-      double delta =
-          (double)raw_angle - (double)motor->state.previous_raw_angle;
-      if (delta < -(double)half_span)
-      {
-        motor->state.wraps += 1;
-      }
-      else if (delta > (double)half_span)
-      {
-        motor->state.wraps -= 1;
-      }
-      motor->state.continuous_angle =
-          (double)raw_angle + (double)motor->state.wraps * span;
-      motor->state.previous_raw_angle = raw_angle;
+      motor->wraps++;
     }
-    motor->state.angle = (float)motor->state.continuous_angle;
+    motor->prev_raw_angle_rad = pos_rad;
+    motor->continuous_angle_rad =
+        (double)motor->wraps * (2.0 * (double)lim.position_max) + (double)pos_rad;
   }
-  BspExitCritical(primask);
+  motor->raw_angle_rad = pos_rad;
+  motor->omega_rad_s = vel_rad_s;
+  motor->torque_nm = trq_nm;
+  motor->temperature_mos_c = t_mos;
+  motor->temperature_rotor_c = t_rotor;
+  motor->error_code = err;
+  motor->driver_enabled = (err == (uint8_t)kDmMotorErrorEnabled);
+  motor->rx_count++;
+  BspSeqlockWriteEnd(&motor->seq);
+
+  // 以驱动器真实反馈 ERR 驱动生命周期状态机，杜绝乐观使能与在途旧帧竞态
+  if (DmMotorErrorIsFault(err))
+  {
+    PeripheralGuardTriggerFault(&motor->guard, err);
+  }
+  else
+  {
+    if (PeripheralIsFault(&motor->guard))
+    {
+      (void)PeripheralGuardClearFault(&motor->guard, now_ms);
+    }
+    if (err == (uint8_t)kDmMotorErrorEnabled)
+    {
+      if (motor->enable_requested && !PeripheralManagerIsEmergencyStopped())
+      {
+        (void)PeripheralGuardConfirmEnabled(&motor->guard);
+      }
+      else if (PeripheralIsEnabled(&motor->guard))
+      {
+        (void)PeripheralGuardDisable(&motor->guard);
+      }
+    }
+    else if (PeripheralIsEnabled(&motor->guard))
+    {
+      (void)PeripheralGuardDisable(&motor->guard);
+    }
+  }
 }
 
-/**
- * @brief 打包达妙特殊控制命令
- * @param motor 达妙电机对象指针
- * @param command 控制命令
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackCommand(DmMotor *motor, DmMotorCommand command,
-                        uint8_t tx_data[8])
+bool DmMotorGetFeedback(const DmMotor *motor, MotorFeedback *out)
 {
-  if (motor == NULL || tx_data == NULL)
+  if (motor == NULL || out == NULL)
+  {
+    return false;
+  }
+
+  uint32_t seq;
+  do
+  {
+    seq = BspSeqlockReadBegin(&motor->seq);
+    out->continuous_angle_rad = motor->continuous_angle_rad;
+    out->single_turn_angle_rad = motor->raw_angle_rad;
+    out->omega_rad_s = motor->omega_rad_s;
+    out->torque_nm = motor->torque_nm;
+    out->current_a = 0.0f;
+    out->temperature_c = motor->temperature_rotor_c;
+    out->temperature_mos_c = motor->temperature_mos_c;
+    out->error_code = motor->error_code;
+    out->rx_count = motor->rx_count;
+    out->angle_initialized = motor->angle_initialized;
+    out->is_enabled = motor->driver_enabled && PeripheralIsEnabled(&motor->guard);
+    out->guard_state = PeripheralGetState(&motor->guard);
+  } while (BspSeqlockReadRetry(&motor->seq, seq));
+
+  return true;
+}
+
+void DmMotorPackCommand(DmMotorCommand command, uint8_t tx_data[8])
+{
+  if (tx_data == NULL)
   {
     return;
   }
-
-  memset(tx_data, 0xFF, 7);
+  memset(tx_data, 0xFF, 7U);
   tx_data[7] = (uint8_t)command;
+}
 
-  if (command == kDmMotorCommandEnable)
+bool DmMotorRequestEnable(DmMotor *motor)
+{
+  if (motor == NULL || motor->bus == NULL || PeripheralManagerIsEmergencyStopped())
   {
-    if (PeripheralIsFault(&motor->guard) ||
-        !PeripheralGuardEnable(&motor->guard))
-    {
-      tx_data[7] = (uint8_t)kDmMotorCommandDisable;
-      return;
-    }
+    return false;
   }
-  else if (command == kDmMotorCommandDisable)
+  PeripheralState st = PeripheralGetState(&motor->guard);
+  if (st != kPeripheralStateDisabled && st != kPeripheralStateEnabled)
   {
-    (void)PeripheralGuardDisable(&motor->guard);
+    return false;
   }
+  motor->enable_requested = true;
+  uint8_t tx[8];
+  DmMotorPackCommand(kDmMotorCommandEnable, tx);
+  return BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U);
 }
 
-/**
- * @brief 打包进入电机模式命令
- * @param motor 达妙电机对象指针
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackEnable(DmMotor *motor, uint8_t tx_data[8])
-{
-  DmMotorPackCommand(motor, kDmMotorCommandEnable, tx_data);
-}
-
-/**
- * @brief 打包退出电机模式命令
- * @param motor 达妙电机对象指针
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackDisable(DmMotor *motor, uint8_t tx_data[8])
-{
-  DmMotorPackCommand(motor, kDmMotorCommandDisable, tx_data);
-}
-
-/**
- * @brief 打包保存当前位置为零点命令
- * @param motor 达妙电机对象指针
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackZeroOffset(DmMotor *motor, uint8_t tx_data[8])
-{
-  DmMotorPackCommand(motor, kDmMotorCommandZeroOffset, tx_data);
-  DmMotorResetUnwrap(motor);
-}
-
-/**
- * @brief 打包清除错误命令
- * @param motor 达妙电机对象指针
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackClearError(DmMotor *motor, uint8_t tx_data[8])
-{
-  DmMotorPackCommand(motor, kDmMotorCommandClearError, tx_data);
-}
-
-/**
- * @brief 设置达妙MIT模式目标角度与可选双级前馈（速度前馈 + 力矩/加速度前馈）
- * @param motor 达妙电机对象指针
- * @param angle 目标角度（rad）
- * @param omega_ff 速度前馈（rad/s），不启用传 0.0f
- * @param torque_ff 力矩前馈（Nm），不启用传 0.0f
- */
-void DmMotorSetMitTarget(DmMotor *motor, float angle, float omega_ff,
-                         float torque_ff)
+bool DmMotorRequestDisable(DmMotor *motor)
 {
   if (motor == NULL)
   {
-    return;
-  }
-  uint32_t primask = BspEnterCritical();
-  if (!motor->state.is_enabled || !PeripheralIsEnabled(&motor->guard))
-  {
-    motor->state.given_omega = 0.0f;
-    motor->state.given_torque = 0.0f;
-    BspExitCritical(primask);
-    return;
-  }
-  if (isfinite(angle))
-  {
-    motor->state.given_angle = angle;
-  }
-  motor->state.given_omega = isfinite(omega_ff) ? omega_ff : 0.0f;
-  motor->state.given_torque = isfinite(torque_ff) ? torque_ff : 0.0f;
-  BspExitCritical(primask);
-}
-
-/**
- * @brief 打包MIT模式控制帧
- * @param motor 达妙电机对象指针
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackMit(const DmMotor *motor, uint8_t tx_data[8])
-{
-  if (motor == NULL || tx_data == NULL)
-  {
-    return;
-  }
-
-  uint32_t primask = BspEnterCritical();
-  bool is_enabled =
-      motor->state.is_enabled && PeripheralIsEnabled(&motor->guard);
-  float given_angle = motor->state.given_angle;
-  float given_omega = motor->state.given_omega;
-  float given_torque = motor->state.given_torque;
-  float kp = motor->state.kp;
-  float kd = motor->state.kd;
-  float raw_angle = motor->state.raw_angle;
-  int32_t wraps = motor->state.wraps;
-  bool angle_initialized = motor->state.angle_initialized;
-  float position_max = motor->limits.position_max;
-  float velocity_max = motor->limits.velocity_max;
-  float torque_max = motor->limits.torque_max;
-  int8_t direction = motor->direction;
-  BspExitCritical(primask);
-
-  if (!is_enabled)
-  {
-    given_omega = 0.0f;
-    given_torque = 0.0f;
-    kp = 0.0f;
-    kd = 0.0f;
-  }
-
-  // 将多圈连续给定角度按当前 wraps 折算回电机单窗协议区间 [-position_max, +position_max]
-  float target_angle = given_angle;
-  if (!isfinite(target_angle))
-  {
-    target_angle = isfinite(raw_angle) ? raw_angle : 0.0f;
-  }
-  else if (angle_initialized && position_max > 0.0f)
-  {
-    double span = 2.0 * (double)position_max;
-    target_angle = (float)((double)target_angle - (double)wraps * span);
-  }
-
-  float dir = (direction < 0) ? -1.0f : 1.0f;
-  uint16_t position =
-      DmMotorFloatToUint(dir * target_angle, -position_max, position_max, 16);
-  uint16_t velocity =
-      DmMotorFloatToUint(dir * given_omega, -velocity_max, velocity_max, 12);
-  uint16_t kp_uint =
-      DmMotorFloatToUint(kp, kDmMotorKpMin, kDmMotorKpMax, 12);
-  uint16_t kd_uint =
-      DmMotorFloatToUint(kd, kDmMotorKdMin, kDmMotorKdMax, 12);
-  uint16_t torque =
-      DmMotorFloatToUint(dir * given_torque, -torque_max, torque_max, 12);
-
-  tx_data[0] = (uint8_t)(position >> 8);
-  tx_data[1] = (uint8_t)(position & 0xFFU);
-  tx_data[2] = (uint8_t)(velocity >> 4);
-  tx_data[3] = (uint8_t)(((velocity & 0x0FU) << 4) | (kp_uint >> 8));
-  tx_data[4] = (uint8_t)(kp_uint & 0xFFU);
-  tx_data[5] = (uint8_t)(kd_uint >> 4);
-  tx_data[6] = (uint8_t)(((kd_uint & 0x0FU) << 4) | (torque >> 8));
-  tx_data[7] = (uint8_t)(torque & 0xFFU);
-}
-
-/**
- * @brief 打包位置速度模式控制帧
- * @param motor 达妙电机对象指针
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackPositionVelocity(const DmMotor *motor, uint8_t tx_data[8])
-{
-  if (motor == NULL || tx_data == NULL)
-  {
-    return;
-  }
-
-  uint32_t primask = BspEnterCritical();
-  bool is_enabled =
-      motor->state.is_enabled && PeripheralIsEnabled(&motor->guard);
-  float state_angle = motor->state.angle;
-  float given_angle = motor->state.given_angle;
-  float given_omega = motor->state.given_omega;
-  int8_t direction = motor->direction;
-  BspExitCritical(primask);
-
-  float safe_angle = isfinite(state_angle) ? state_angle : 0.0f;
-  float angle = isfinite(given_angle) ? given_angle : safe_angle;
-  float omega = isfinite(given_omega) ? given_omega : 0.0f;
-  if (!is_enabled)
-  {
-    angle = safe_angle;
-    omega = 0.0f;
-  }
-
-  float dir = (direction < 0) ? -1.0f : 1.0f;
-  DmMotorPackFloat(dir * angle, &tx_data[0]);
-  DmMotorPackFloat(omega, &tx_data[4]);
-}
-
-/**
- * @brief 打包速度模式控制帧
- * @param motor 达妙电机对象指针
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackVelocity(const DmMotor *motor, uint8_t tx_data[8])
-{
-  if (motor == NULL || tx_data == NULL)
-  {
-    return;
-  }
-
-  uint32_t primask = BspEnterCritical();
-  bool is_enabled =
-      motor->state.is_enabled && PeripheralIsEnabled(&motor->guard);
-  float given_omega = motor->state.given_omega;
-  int8_t direction = motor->direction;
-  BspExitCritical(primask);
-
-  float dir = (direction < 0) ? -1.0f : 1.0f;
-  float omega = (!is_enabled || !isfinite(given_omega)) ? 0.0f : given_omega;
-  DmMotorPackFloat(dir * omega, &tx_data[0]);
-  memset(&tx_data[4], 0, 4);
-}
-
-/**
- * @brief 打包力位混控模式控制帧
- * @param motor 达妙电机对象指针
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void DmMotorPackForcePosition(const DmMotor *motor, uint8_t tx_data[8])
-{
-  if (motor == NULL || tx_data == NULL)
-  {
-    return;
-  }
-
-  uint32_t primask = BspEnterCritical();
-  bool is_enabled =
-      motor->state.is_enabled && PeripheralIsEnabled(&motor->guard);
-  float state_angle = motor->state.angle;
-  float given_angle = motor->state.given_angle;
-  uint16_t velocity_limit = motor->state.velocity_limit;
-  uint16_t current_limit = motor->state.current_limit;
-  int8_t direction = motor->direction;
-  BspExitCritical(primask);
-
-  float safe_angle = isfinite(state_angle) ? state_angle : 0.0f;
-  float angle = isfinite(given_angle) ? given_angle : safe_angle;
-  if (!is_enabled)
-  {
-    angle = safe_angle;
-    velocity_limit = 0U;
-    current_limit = 0U;
-  }
-
-  float dir = (direction < 0) ? -1.0f : 1.0f;
-  DmMotorPackFloat(dir * angle, &tx_data[0]);
-  tx_data[4] = (uint8_t)(velocity_limit & 0xFFU);
-  tx_data[5] = (uint8_t)(velocity_limit >> 8);
-  tx_data[6] = (uint8_t)(current_limit & 0xFFU);
-  tx_data[7] = (uint8_t)(current_limit >> 8);
-}
-
-/**
- * @brief 使用默认重试周期初始化 DM 电机通用服务配置
- * @param config 配置结构体指针
- */
-void DmMotorServiceConfigInit(DmMotorServiceConfig *config)
-{
-  if (config == NULL)
-  {
-    return;
-  }
-  config->probe_period_ms = 20U;
-  config->safe_disable_period_ms = 20U;
-  config->enable_retry_ms = 50U;
-  config->clear_err_retry_ms = 100U;
-}
-
-/**
- * @brief 清空 DM 电机通用服务节流状态
- * @param tracker 状态结构体指针
- */
-void DmMotorServiceReset(DmMotorServiceTracker *tracker)
-{
-  if (tracker == NULL)
-  {
-    return;
-  }
-  memset(tracker, 0, sizeof(*tracker));
-}
-
-/**
- * @brief 总线无关的 DM 电机单拍服务状态机（探测/清错/失能/使能/MIT 打包）
- * @note 在 Fault / Uninit / Probing / Offline / 非使能分支中均会清零 has_enable_tx，
- *       确保清错或重连恢复至 Disabled 后首拍立即发送 0xFC 使能帧。
- * @return true 表示当前处于闭环使能态且已生成有效 MIT 控制帧
- */
-bool DmMotorServiceStep(DmMotor *motor, DmMotorServiceTracker *tracker,
-                        const DmMotorServiceConfig *config, bool active,
-                        bool clear_fault_req, float kp, float kd, float angle,
-                        float omega_ff, float torque_ff, uint32_t now_ms,
-                        uint32_t *tx_id_out, uint8_t tx_data_out[8],
-                        bool *should_tx_out)
-{
-  if (should_tx_out != NULL)
-  {
-    *should_tx_out = false;
-  }
-  if (tx_id_out != NULL)
-  {
-    *tx_id_out = 0U;
-  }
-  if (motor == NULL || tracker == NULL || tx_data_out == NULL)
-  {
     return false;
   }
-
-  DmMotorServiceConfig default_cfg;
-  const DmMotorServiceConfig *cfg = config;
-  if (cfg == NULL)
+  motor->enable_requested = false;
+  (void)PeripheralGuardDisable(&motor->guard);
+  if (motor->bus == NULL)
   {
-    DmMotorServiceConfigInit(&default_cfg);
-    cfg = &default_cfg;
-  }
-
-  uint32_t tx_id = DmMotorTxId(motor);
-  if (tx_id_out != NULL)
-  {
-    *tx_id_out = tx_id;
-  }
-
-  uint32_t primask = BspEnterCritical();
-  PeripheralState state = motor->guard.state;
-  BspExitCritical(primask);
-
-  // 1. 故障态：按请求或重试周期发 0xFB 清错，禁止使能与力矩输出
-  if (state == kPeripheralStateFault)
-  {
-    tracker->was_enabled = false;
-    tracker->has_enable_tx = false;
-    if (clear_fault_req || !tracker->has_clear_tx ||
-        (uint32_t)(now_ms - tracker->last_clear_err_ms) >=
-            cfg->clear_err_retry_ms)
-    {
-      tracker->last_clear_err_ms = now_ms;
-      tracker->has_clear_tx = true;
-      DmMotorPackClearError(motor, tx_data_out);
-      if (should_tx_out != NULL)
-      {
-        *should_tx_out = true;
-      }
-    }
-    return false;
-  }
-
-  // 2. 未初始化、握手自检或离线态：周期发 0xFD 唤醒反馈
-  if (state == kPeripheralStateUninit || state == kPeripheralStateProbing ||
-      state == kPeripheralStateOffline)
-  {
-    tracker->was_enabled = false;
-    tracker->has_enable_tx = false;
-    if (!tracker->has_probe_tx ||
-        (uint32_t)(now_ms - tracker->last_probe_ms) >= cfg->probe_period_ms)
-    {
-      tracker->last_probe_ms = now_ms;
-      tracker->has_probe_tx = true;
-      DmMotorPackDisable(motor, tx_data_out);
-      if (should_tx_out != NULL)
-      {
-        *should_tx_out = true;
-      }
-    }
-    return false;
-  }
-
-  // 3. 安全失能或全局急停态：发 0xFD 退出电机模式并清零使能重试节流标记
-  if (!active || PeripheralManagerIsEmergencyStopped())
-  {
-    if (tracker->was_enabled || PeripheralIsEnabled(&motor->guard) ||
-        !tracker->has_disable_tx ||
-        (uint32_t)(now_ms - tracker->last_disable_ms) >=
-            cfg->safe_disable_period_ms)
-    {
-      tracker->last_disable_ms = now_ms;
-      tracker->has_disable_tx = true;
-      DmMotorPackDisable(motor, tx_data_out);
-      if (should_tx_out != NULL)
-      {
-        *should_tx_out = true;
-      }
-    }
-    tracker->was_enabled = false;
-    tracker->has_enable_tx = false;
-    return false;
-  }
-
-  // 4. 就绪待命态：首拍或超重试周期立即发 0xFC 使能
-  if (state == kPeripheralStateDisabled)
-  {
-    tracker->was_enabled = false;
-    if (!tracker->has_enable_tx ||
-        (uint32_t)(now_ms - tracker->last_enable_ms) >= cfg->enable_retry_ms)
-    {
-      tracker->last_enable_ms = now_ms;
-      tracker->has_enable_tx = true;
-      DmMotorPackEnable(motor, tx_data_out);
-      if (should_tx_out != NULL)
-      {
-        *should_tx_out = true;
-      }
-    }
-    return false;
-  }
-
-  // 5. 闭环使能态：生成 MIT 控制帧
-  if (state == kPeripheralStateEnabled)
-  {
-    float safe_kp = isfinite(kp) ? kp : 0.0f;
-    float safe_kd = isfinite(kd) ? kd : 0.0f;
-    float safe_angle = isfinite(angle) ? angle : 0.0f;
-    float safe_omega = isfinite(omega_ff) ? omega_ff : 0.0f;
-    float safe_torque = isfinite(torque_ff) ? torque_ff : 0.0f;
-
-    primask = BspEnterCritical();
-    motor->state.kp = safe_kp;
-    motor->state.kd = safe_kd;
-    BspExitCritical(primask);
-
-    DmMotorSetMitTarget(motor, safe_angle, safe_omega, safe_torque);
-    DmMotorPackMit(motor, tx_data_out);
-    if (should_tx_out != NULL)
-    {
-      *should_tx_out = true;
-    }
-    tracker->was_enabled = true;
     return true;
   }
+  uint8_t tx[8];
+  DmMotorPackCommand(kDmMotorCommandDisable, tx);
+  return BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U);
+}
 
-  return false;
+bool DmMotorRequestClearFault(DmMotor *motor, uint32_t now_ms)
+{
+  if (motor == NULL || motor->bus == NULL)
+  {
+    return false;
+  }
+  uint8_t tx[8];
+  DmMotorPackCommand(kDmMotorCommandClearError, tx);
+  bool sent = BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U);
+  if (sent)
+  {
+    (void)PeripheralGuardClearFault(&motor->guard, now_ms);
+  }
+  return sent;
+}
+
+bool DmMotorRequestZeroOffset(DmMotor *motor)
+{
+  if (motor == NULL || motor->bus == NULL || !PeripheralIsOnline(&motor->guard))
+  {
+    return false;
+  }
+  uint8_t tx[8];
+  DmMotorPackCommand(kDmMotorCommandZeroOffset, tx);
+  bool sent = BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U);
+  if (sent)
+  {
+    DmMotorResetUnwrap(motor);
+  }
+  return sent;
+}
+
+bool DmMotorSendMit(DmMotor *motor, float pos_rad, float vel_rad_s, float kp, float kd,
+                    float torque_nm)
+{
+  if (motor == NULL || motor->bus == NULL || motor->mode != kDmMotorModeMit)
+  {
+    return false;
+  }
+
+  bool active = PeripheralIsEnabled(&motor->guard) && !PeripheralManagerIsEmergencyStopped() &&
+                isfinite(pos_rad) && isfinite(vel_rad_s) && isfinite(kp) && isfinite(kd) &&
+                isfinite(torque_nm);
+
+  DmMotorLimits lim = motor->limits;
+  float dir = (float)motor->direction;
+
+  float p_cmd = 0.0f;
+  float v_cmd = 0.0f;
+  float kp_cmd = 0.0f;
+  float kd_cmd = 0.0f;
+  float t_cmd = 0.0f;
+
+  if (active)
+  {
+    // 将多圈连续目标角折叠至当前圈对称区间，避免跨 ±PMAX 边界时直接锁死在边界
+    double p_rel = (double)pos_rad - (double)motor->wraps * (2.0 * (double)lim.position_max);
+    p_cmd = dir * DmClampFloat((float)p_rel, -lim.position_max, lim.position_max);
+    v_cmd = dir * DmClampFloat(vel_rad_s, -lim.velocity_max, lim.velocity_max);
+    kp_cmd = DmClampFloat(kp, kDmKpMin, kDmKpMax);
+    kd_cmd = DmClampFloat(kd, kDmKdMin, kDmKdMax);
+    t_cmd = dir * DmClampFloat(torque_nm, -lim.torque_max, lim.torque_max);
+  }
+
+  uint16_t p_u = DmFloatToUint(p_cmd, -lim.position_max, lim.position_max, 16U);
+  uint16_t v_u = DmFloatToUint(v_cmd, -lim.velocity_max, lim.velocity_max, 12U);
+  uint16_t kp_u = DmFloatToUint(kp_cmd, kDmKpMin, kDmKpMax, 12U);
+  uint16_t kd_u = DmFloatToUint(kd_cmd, kDmKdMin, kDmKdMax, 12U);
+  uint16_t t_u = DmFloatToUint(t_cmd, -lim.torque_max, lim.torque_max, 12U);
+
+  uint8_t tx[8];
+  tx[0] = (uint8_t)(p_u >> 8U);
+  tx[1] = (uint8_t)(p_u & 0xFFU);
+  tx[2] = (uint8_t)(v_u >> 4U);
+  tx[3] = (uint8_t)(((v_u & 0x0FU) << 4U) | ((kp_u >> 8U) & 0x0FU));
+  tx[4] = (uint8_t)(kp_u & 0xFFU);
+  tx[5] = (uint8_t)(kd_u >> 4U);
+  tx[6] = (uint8_t)(((kd_u & 0x0FU) << 4U) | ((t_u >> 8U) & 0x0FU));
+  tx[7] = (uint8_t)(t_u & 0xFFU);
+
+  return BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U);
+}
+
+bool DmMotorSendPosVel(DmMotor *motor, float pos_rad, float vel_limit_rad_s)
+{
+  if (motor == NULL || motor->bus == NULL || motor->mode != kDmMotorModePositionVelocity)
+  {
+    return false;
+  }
+
+  bool active = PeripheralIsEnabled(&motor->guard) && !PeripheralManagerIsEmergencyStopped() &&
+                isfinite(pos_rad) && isfinite(vel_limit_rad_s);
+  float p_cmd = active ? ((float)motor->direction * pos_rad) : 0.0f;
+  float v_cmd = active ? fabsf(vel_limit_rad_s) : 0.0f;
+
+  uint8_t tx[8];
+  memcpy(&tx[0], &p_cmd, sizeof(float));
+  memcpy(&tx[4], &v_cmd, sizeof(float));
+  return BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U);
+}
+
+bool DmMotorSendVel(DmMotor *motor, float vel_rad_s)
+{
+  if (motor == NULL || motor->bus == NULL || motor->mode != kDmMotorModeVelocity)
+  {
+    return false;
+  }
+
+  bool active = PeripheralIsEnabled(&motor->guard) && !PeripheralManagerIsEmergencyStopped() &&
+                isfinite(vel_rad_s);
+  float v_cmd = active ? ((float)motor->direction * vel_rad_s) : 0.0f;
+
+  uint8_t tx[4];
+  memcpy(&tx[0], &v_cmd, sizeof(float));
+  return BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 4U);
+}
+
+bool DmMotorSendForcePos(DmMotor *motor, float pos_rad, float vel_limit_rad_s,
+                         float torque_limit_nm)
+{
+  if (motor == NULL || motor->bus == NULL || motor->mode != kDmMotorModeForcePosition)
+  {
+    return false;
+  }
+
+  bool active = PeripheralIsEnabled(&motor->guard) && !PeripheralManagerIsEmergencyStopped() &&
+                isfinite(pos_rad) && isfinite(vel_limit_rad_s) && isfinite(torque_limit_nm);
+  float p_cmd = active ? ((float)motor->direction * pos_rad) : 0.0f;
+  float v_scaled = active ? (fabsf(vel_limit_rad_s) * 100.0f) : 0.0f;
+  uint16_t v_u = (uint16_t)DmClampFloat(v_scaled + 0.5f, 0.0f, 10000.0f);
+  float i_units = active ? fabsf(DmMotorTorqueToCurrentUnits(motor, torque_limit_nm)) : 0.0f;
+  uint16_t i_u = (uint16_t)DmClampFloat(i_units + 0.5f, 0.0f, kDmCurrentUnitsMax);
+
+  uint8_t tx[8];
+  memcpy(&tx[0], &p_cmd, sizeof(float));
+  tx[4] = (uint8_t)(v_u & 0xFFU);
+  tx[5] = (uint8_t)(v_u >> 8U);
+  tx[6] = (uint8_t)(i_u & 0xFFU);
+  tx[7] = (uint8_t)(i_u >> 8U);
+  return BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U);
+}
+
+void DmMotorService(DmMotor *motor, bool want_enable, bool want_clear_fault, uint32_t now_ms)
+{
+  if (motor == NULL || motor->bus == NULL)
+  {
+    return;
+  }
+
+  bool estop = PeripheralManagerIsEmergencyStopped();
+  bool allow_enable = want_enable && !estop;
+  motor->enable_requested = allow_enable;
+
+  PeripheralState st = PeripheralGetState(&motor->guard);
+  uint32_t elapsed = now_ms - motor->last_cmd_ms;
+
+  if (st == kPeripheralStateProbing || st == kPeripheralStateOffline)
+  {
+    if (!motor->has_cmd_tx || elapsed >= (uint32_t)kDmServiceProbePeriodMs)
+    {
+      uint8_t tx[8];
+      DmMotorPackCommand(kDmMotorCommandDisable, tx);
+      if (BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U))
+      {
+        motor->last_cmd_ms = now_ms;
+        motor->has_cmd_tx = true;
+      }
+    }
+    return;
+  }
+
+  if (st == kPeripheralStateFault)
+  {
+    if (want_clear_fault && (!motor->has_cmd_tx || elapsed >= (uint32_t)kDmServiceClearRetryMs))
+    {
+      uint8_t tx[8];
+      DmMotorPackCommand(kDmMotorCommandClearError, tx);
+      if (BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U))
+      {
+        motor->last_cmd_ms = now_ms;
+        motor->has_cmd_tx = true;
+      }
+    }
+    return;
+  }
+
+  if (st == kPeripheralStateDisabled)
+  {
+    if (allow_enable)
+    {
+      if (!motor->has_cmd_tx || elapsed >= (uint32_t)kDmServiceEnableRetryMs)
+      {
+        if (DmMotorRequestEnable(motor))
+        {
+          motor->last_cmd_ms = now_ms;
+          motor->has_cmd_tx = true;
+        }
+      }
+    }
+    else if (!motor->has_cmd_tx || elapsed >= (uint32_t)kDmServiceDisablePeriodMs)
+    {
+      uint8_t tx[8];
+      DmMotorPackCommand(kDmMotorCommandDisable, tx);
+      if (BspFdcanTransmit(motor->bus, DmMotorTxId(motor), tx, 8U))
+      {
+        motor->last_cmd_ms = now_ms;
+        motor->has_cmd_tx = true;
+      }
+    }
+    return;
+  }
+
+  if (st == kPeripheralStateEnabled && !allow_enable)
+  {
+    (void)DmMotorRequestDisable(motor);
+    motor->last_cmd_ms = now_ms;
+    motor->has_cmd_tx = true;
+  }
 }

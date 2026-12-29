@@ -1,334 +1,355 @@
 #include "dev_lk_motor.h"
 
+#include <math.h>
+#include <stddef.h>
 #include <string.h>
 
-#include "bsp_critical.h"
-#include "stm32h7xx_hal.h"
+#include "alg_conversion.h"
+#include "bsp_time.h"
 
-static bool LkMotorGuardEnableHook(void *device_ptr)
+static const float kLkDefaultTorqueConstant = 0.003645f;
+
+static bool LkIsTelemetryCmd(uint8_t cmd)
+{
+  return (cmd == 0x9CU) || (cmd >= 0xA1U && cmd <= 0xA8U);
+}
+
+static void LkGuardDisableHook(void *device_ptr)
 {
   LkMotor *motor = (LkMotor *)device_ptr;
   if (motor == NULL)
+  {
+    return;
+  }
+  motor->is_enabled = false;
+  motor->target_current_units = 0;
+}
+
+static void LkGuardResyncHook(void *device_ptr)
+{
+  LkMotor *motor = (LkMotor *)device_ptr;
+  if (motor == NULL)
+  {
+    return;
+  }
+  motor->angle_initialized = false;
+  motor->total_rounds = 0;
+  motor->prev_encoder = 0U;
+  motor->continuous_angle_rad = 0.0;
+}
+
+static const PeripheralOps s_lk_peripheral_ops = {
+    .on_disable = LkGuardDisableHook,
+    .on_offline = LkGuardDisableHook,
+    .on_resync = LkGuardResyncHook,
+    .on_reconnect_probe = NULL,
+};
+
+static void LkBusRxTrampoline(uint32_t std_id, const uint8_t *data, uint8_t dlc, void *ctx)
+{
+  (void)std_id;
+  LkMotor *motor = (LkMotor *)ctx;
+  if (motor == NULL || data == NULL || dlc < 8U)
+  {
+    return;
+  }
+  LkMotorProcessFrame(motor, data, BspGetTickMs());
+}
+
+bool LkMotorInit(LkMotor *motor, const LkMotorConfig *cfg)
+{
+  if (motor == NULL || cfg == NULL || cfg->motor_id < 1U || cfg->motor_id > 32U)
   {
     return false;
   }
-  uint32_t primask = BspEnterCritical();
-  motor->state.is_enabled = true;
-  BspExitCritical(primask);
-  return true;
-}
 
-static void LkMotorGuardDisableHook(void *device_ptr)
-{
-  LkMotor *motor = (LkMotor *)device_ptr;
-  if (motor == NULL)
+  uint8_t bits =
+      (cfg->encoder_bits == 0U) ? (uint8_t)kLkMotorDefaultEncoderBits : cfg->encoder_bits;
+  if (bits < 12U || bits > 18U)
   {
-    return;
+    return false;
   }
-  uint32_t primask = BspEnterCritical();
-  motor->state.is_enabled = false;
-  motor->state.given_current_units = 0;
-  BspExitCritical(primask);
-}
 
-static void LkMotorGuardResyncHook(void *device_ptr)
-{
-  LkMotor *motor = (LkMotor *)device_ptr;
-  if (motor == NULL)
-  {
-    return;
-  }
-  // 离线恢复防暴冲：重置多圈累计初始化标志与圈数计数
-  uint32_t primask = BspEnterCritical();
-  motor->state.is_encoder_initialized = false;
-  motor->state.total_round = 0;
-  motor->state.is_enabled = false;
-  motor->state.given_current_units = 0;
-  BspExitCritical(primask);
-}
-
-/**
- * @brief 限制LK电机电流单位值
- * @param current_units 输入电流单位值
- * @return 限幅后的电流单位值
- */
-static int16_t LkMotorClampCurrent(int16_t current_units)
-{
-  const int16_t kMinCurrent = -2000;
-  const int16_t kMaxCurrent = 2000;
-
-  if (current_units > kMaxCurrent)
-  {
-    return kMaxCurrent;
-  }
-  if (current_units < kMinCurrent)
-  {
-    return kMinCurrent;
-  }
-  return current_units;
-}
-
-/**
- * @brief 获取LK电机反馈CAN ID
- * @param motor LK电机对象指针
- * @return 反馈CAN ID，参数无效时返回0
- */
-uint32_t LkMotorFeedbackId(const LkMotor *motor)
-{
-  if (motor == NULL)
-  {
-    return 0U;
-  }
-  return kLkMotorFeedbackBaseId + (uint32_t)motor->state.id;
-}
-
-/**
- * @brief 初始化LK电机对象
- * @param motor LK电机对象指针
- * @param id 电机ID，范围1~4
- */
-void LkMotorInit(LkMotor *motor, uint8_t id)
-{
-  if (motor == NULL)
-  {
-    return;
-  }
+  int16_t cur_limit = (cfg->current_limit_units > 0) ? cfg->current_limit_units
+                                                     : (int16_t)kLkMotorDefaultCurrentLimitUnits;
+  float kt = (isfinite(cfg->torque_constant_nm_per_unit) && cfg->torque_constant_nm_per_unit > 0.0f)
+                 ? cfg->torque_constant_nm_per_unit
+                 : kLkDefaultTorqueConstant;
 
   memset(motor, 0, sizeof(*motor));
-  motor->state.id = id;
-  motor->state.is_enabled = false;
-  motor->direction = 1;
+  motor->bus = cfg->bus;
+  motor->motor_id = cfg->motor_id;
+  motor->std_id = (uint32_t)kLkMotorSingleBaseId + (uint32_t)cfg->motor_id;
+  motor->direction = (cfg->direction < 0) ? -1 : 1;
+  motor->current_limit_units = cur_limit;
+  motor->torque_constant_nm_per_unit = kt;
+  motor->encoder_counts = (1UL << bits);
 
-  PeripheralOps ops = {
-      .on_enable = LkMotorGuardEnableHook,
-      .on_disable = LkMotorGuardDisableHook,
-      .on_offline = LkMotorGuardDisableHook,
-      .on_resync = LkMotorGuardResyncHook,
-      .on_clear_fault = NULL,
-      .on_reconnect_probe = NULL,
-  };
-  PeripheralGuardInit(&motor->guard, "lk_motor", kPeripheralTypeMotorLk,
-                      kPeripheralDefaultTimeoutMotorMs, motor, &ops);
+  PeripheralGuardInit(&motor->guard, (cfg->name != NULL) ? cfg->name : "lk_motor",
+                      kPeripheralTypeMotorLk, cfg->timeout_ms, motor, &s_lk_peripheral_ops);
+
+  if (motor->bus != NULL)
+  {
+    if (!BspFdcanRegisterRx(motor->bus, motor->std_id, 0x7FFU, LkBusRxTrampoline, motor))
+    {
+      return false;
+    }
+  }
+  return true;
 }
 
-/**
- * @brief 设置LK电机方向标志（+1 正向，-1 反向）
- * @param motor LK电机对象指针
- * @param direction 方向标志（>=0 视为 +1，<0 视为 -1）
- */
-void LkMotorSetDirection(LkMotor *motor, int8_t direction)
+void LkMotorDeinit(LkMotor *motor)
 {
   if (motor == NULL)
   {
     return;
   }
-  int8_t normalized = (direction < 0) ? -1 : 1;
-  uint32_t primask = BspEnterCritical();
-  if (motor->direction != normalized)
+  if (motor->bus != NULL)
   {
-    motor->direction = normalized;
-    motor->state.is_encoder_initialized = false;
-    motor->state.total_round = 0;
+    (void)BspFdcanUnregisterRx(motor->bus, LkBusRxTrampoline, motor);
   }
-  BspExitCritical(primask);
+  (void)PeripheralGuardDisable(&motor->guard);
+  (void)PeripheralManagerUnregister(&motor->guard);
 }
 
-/**
- * @brief 获取LK电机反馈状态的原子快照（线程/ISR安全）
- * @param motor LK电机对象指针
- * @param out 输出快照指针
- * @return true 读取成功; false 参数为空
- */
-bool LkMotorGetSnapshot(const LkMotor *motor, LkMotorSnapshot *out)
+bool LkMotorEnable(LkMotor *motor)
 {
-  if (motor == NULL || out == NULL)
+  if (motor == NULL)
   {
     return false;
   }
-  uint32_t primask = BspEnterCritical();
-  out->encoder = motor->state.encoder;
-  out->total_round = motor->state.total_round;
-  out->angle = motor->state.angle;
-  out->total_angle = motor->state.total_angle;
-  out->omega = motor->state.omega;
-  out->current_units = motor->state.current_units;
-  out->torque = motor->state.torque;
-  out->temperature = motor->state.temperature;
-  out->is_encoder_initialized = motor->state.is_encoder_initialized;
-  out->is_enabled = motor->state.is_enabled;
-  out->guard_state = motor->guard.state;
-  BspExitCritical(primask);
-  return true;
+  if (!PeripheralGuardEnable(&motor->guard))
+  {
+    return false;
+  }
+  uint32_t saved = BspEnterCritical();
+  motor->is_enabled = PeripheralIsEnabled(&motor->guard);
+  BspExitCritical(saved);
+  return motor->is_enabled;
 }
 
-/**
- * @brief 更新LK电机反馈数据
- * @param motor LK电机对象指针
- * @param rx_data CAN反馈数据，长度8字节
- */
-void LkMotorUpdate(LkMotor *motor, const uint8_t rx_data[8])
+void LkMotorDisable(LkMotor *motor)
+{
+  if (motor == NULL)
+  {
+    return;
+  }
+  (void)PeripheralGuardDisable(&motor->guard);
+}
+
+bool LkMotorSetCurrentUnits(LkMotor *motor, int16_t current_units)
+{
+  if (motor == NULL)
+  {
+    return false;
+  }
+
+  int16_t clamped = current_units;
+  if (clamped > motor->current_limit_units)
+  {
+    clamped = motor->current_limit_units;
+  }
+  else if (clamped < -motor->current_limit_units)
+  {
+    clamped = (int16_t)(-motor->current_limit_units);
+  }
+
+  uint32_t saved = BspEnterCritical();
+  bool active = motor->is_enabled && PeripheralIsEnabled(&motor->guard) &&
+                !PeripheralManagerIsEmergencyStopped();
+  motor->target_current_units = active ? clamped : 0;
+  BspExitCritical(saved);
+  return active;
+}
+
+bool LkMotorSetTorqueNm(LkMotor *motor, float torque_nm)
+{
+  if (motor == NULL || !isfinite(torque_nm) || !(motor->torque_constant_nm_per_unit > 0.0f))
+  {
+    (void)LkMotorSetCurrentUnits(motor, 0);
+    return false;
+  }
+  float units_f = torque_nm / motor->torque_constant_nm_per_unit;
+  float lim = (float)motor->current_limit_units;
+  units_f = MathClamp(units_f, -lim, lim);
+  int16_t units = (int16_t)(units_f >= 0.0f ? (units_f + 0.5f) : (units_f - 0.5f));
+  return LkMotorSetCurrentUnits(motor, units);
+}
+
+void LkMotorProcessFrame(LkMotor *motor, const uint8_t rx_data[8], uint32_t now_ms)
 {
   if (motor == NULL || rx_data == NULL)
   {
     return;
   }
 
-  // 先刷新外设心跳喂狗，若刚从离线态恢复则先触发 on_resync 重置多圈展开基准
-  PeripheralGuardFeed(&motor->guard, HAL_GetTick());
+  uint8_t cmd = rx_data[0];
 
-  // 仅解析电机实时状态反馈帧（0x9C 读取状态2，0xA1~0xA8 闭环控制回复）
-  if (rx_data[0] != 0x9CU && (rx_data[0] < 0xA1U || rx_data[0] > 0xA8U))
+  // 状态 1 错误状态帧（0x9A）：字节 7 非零表示硬件故障
+  if (cmd == 0x9AU)
+  {
+    uint8_t err = rx_data[7];
+    PeripheralGuardFeed(&motor->guard, now_ms);
+    BspSeqlockWriteBegin(&motor->seq);
+    motor->temperature_c = (float)(int8_t)rx_data[1];
+    motor->error_code = err;
+    motor->rx_count++;
+    BspSeqlockWriteEnd(&motor->seq);
+
+    if (err != 0U)
+    {
+      PeripheralGuardTriggerFault(&motor->guard, err);
+    }
+    else if (PeripheralIsFault(&motor->guard))
+    {
+      (void)PeripheralGuardClearFault(&motor->guard, now_ms);
+    }
+    return;
+  }
+
+  // 先校验命令字，再喂狗，避免非法/未知帧误触发重同步或续命看门狗
+  if (!LkIsTelemetryCmd(cmd))
   {
     return;
   }
 
-  uint16_t raw_encoder =
-      (uint16_t)(((uint16_t)rx_data[7] << 8) | (uint16_t)rx_data[6]);
-  int16_t speed_dps =
-      (int16_t)(((uint16_t)rx_data[5] << 8) | (uint16_t)rx_data[4]);
-  int16_t raw_current_units =
-      (int16_t)(((uint16_t)rx_data[3] << 8) | (uint16_t)rx_data[2]);
-  uint8_t temp = rx_data[1];
-
-  uint32_t primask = BspEnterCritical();
-  int8_t dir = (motor->direction < 0) ? -1 : 1;
-  float dir_f = (float)dir;
-  uint16_t encoder =
-      (dir < 0) ? (uint16_t)(65536U - (uint32_t)raw_encoder) : raw_encoder;
-
-  motor->state.last_encoder = motor->state.encoder;
-  motor->state.encoder = encoder;
-
-  // 通过编码器跨半圈阈值判断溢出方向，得到连续累计角度。
-  if (!motor->state.is_encoder_initialized)
+  float temp_c = (float)(int8_t)rx_data[1];
+  int16_t raw_iq = (int16_t)((uint16_t)rx_data[2] | ((uint16_t)rx_data[3] << 8U));
+  int16_t raw_speed_dps = (int16_t)((uint16_t)rx_data[4] | ((uint16_t)rx_data[5] << 8U));
+  uint32_t raw_ecd = (uint32_t)((uint16_t)rx_data[6] | ((uint16_t)rx_data[7] << 8U));
+  if (raw_ecd >= motor->encoder_counts)
   {
-    motor->state.last_encoder = encoder;
-    motor->state.is_encoder_initialized = true;
+    raw_ecd %= motor->encoder_counts;
+  }
+
+  uint32_t ecd =
+      (motor->direction < 0 && raw_ecd > 0U) ? (motor->encoder_counts - raw_ecd) : raw_ecd;
+  float dir = (float)motor->direction;
+  double two_pi = 2.0 * 3.14159265358979323846;
+  float single_rad = (float)(((double)ecd / (double)motor->encoder_counts) * two_pi);
+  float omega_rad_s = dir * DegreeToRadian((float)raw_speed_dps);
+  float torque_nm = dir * ((float)raw_iq * motor->torque_constant_nm_per_unit);
+
+  PeripheralGuardFeed(&motor->guard, now_ms);
+
+  BspSeqlockWriteBegin(&motor->seq);
+  if (!motor->angle_initialized)
+  {
+    motor->prev_encoder = ecd;
+    motor->total_rounds = 0;
+    motor->continuous_angle_rad = (double)single_rad;
+    motor->angle_initialized = true;
   }
   else
   {
-    int32_t delta = (int32_t)encoder - (int32_t)motor->state.last_encoder;
-    if (delta > 32768)
+    int32_t half = (int32_t)(motor->encoder_counts / 2U);
+    int32_t diff = (int32_t)ecd - (int32_t)motor->prev_encoder;
+    if (diff > half)
     {
-      motor->state.total_round--;
+      motor->total_rounds--;
     }
-    else if (delta < -32768)
+    else if (diff < -half)
     {
-      motor->state.total_round++;
+      motor->total_rounds++;
     }
-    motor->state.last_encoder = encoder;
+    motor->prev_encoder = ecd;
+    motor->continuous_angle_rad = (double)motor->total_rounds * two_pi +
+                                  ((double)ecd / (double)motor->encoder_counts) * two_pi;
   }
-
-  int16_t current_units =
-      (int16_t)((int32_t)dir * (int32_t)LkMotorClampCurrent(raw_current_units));
-  motor->state.current_units = current_units;
-  motor->state.temperature = temp;
-  motor->state.angle =
-      (float)encoder * kLkMotorEncoderToDegree * kLkMotorDegreeToRadian;
-  motor->state.total_angle =
-      ((float)motor->state.total_round * 360.0f +
-       (float)encoder * kLkMotorEncoderToDegree) *
-      kLkMotorDegreeToRadian;
-  motor->state.omega = dir_f * (float)speed_dps * kLkMotorDegreeToRadian;
-  motor->state.torque = (float)current_units * kLkMotorCurrentToTorque;
-  BspExitCritical(primask);
+  motor->single_turn_angle_rad = single_rad;
+  motor->omega_rad_s = omega_rad_s;
+  motor->torque_nm = torque_nm;
+  motor->temperature_c = temp_c;
+  motor->rx_count++;
+  BspSeqlockWriteEnd(&motor->seq);
 }
 
-/**
- * @brief 设置LK电机目标电流单位值
- * @param motor LK电机对象指针
- * @param current_units 目标电流单位值
- */
-void LkMotorSetCurrentUnits(LkMotor *motor, int16_t current_units)
+bool LkMotorGetFeedback(const LkMotor *motor, MotorFeedback *out)
 {
-  if (motor == NULL)
+  if (motor == NULL || out == NULL)
   {
-    return;
+    return false;
   }
-  motor->state.given_current_units = LkMotorClampCurrent(current_units);
+
+  uint32_t seq;
+  do
+  {
+    seq = BspSeqlockReadBegin(&motor->seq);
+    out->continuous_angle_rad = motor->continuous_angle_rad;
+    out->single_turn_angle_rad = motor->single_turn_angle_rad;
+    out->omega_rad_s = motor->omega_rad_s;
+    out->torque_nm = motor->torque_nm;
+    out->current_a = 0.0f;
+    out->temperature_c = motor->temperature_c;
+    out->temperature_mos_c = 0.0f;
+    out->error_code = motor->error_code;
+    out->rx_count = motor->rx_count;
+    out->angle_initialized = motor->angle_initialized;
+    out->is_enabled = motor->is_enabled && PeripheralIsEnabled(&motor->guard);
+    out->guard_state = PeripheralGetState(&motor->guard);
+  } while (BspSeqlockReadRetry(&motor->seq, seq));
+
+  return true;
 }
 
-/**
- * @brief 使能LK电机控制输出
- * @param motor LK电机对象指针
- */
-void LkMotorEnable(LkMotor *motor)
+bool LkMotorRequestClearFault(LkMotor *motor, uint32_t now_ms)
 {
-  if (motor != NULL)
+  if (motor == NULL || motor->bus == NULL)
   {
-    (void)PeripheralGuardEnable(&motor->guard);
+    return false;
   }
+  uint8_t tx[8] = {0x9BU, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+  bool sent = BspFdcanTransmit(motor->bus, motor->std_id, tx, 8U);
+  if (sent)
+  {
+    (void)PeripheralGuardClearFault(&motor->guard, now_ms);
+  }
+  return sent;
 }
 
-/**
- * @brief 失能LK电机控制输出并清零目标电流
- * @param motor LK电机对象指针
- */
-void LkMotorDisable(LkMotor *motor)
+bool LkMotorPackGroup(LkMotor *const *motors, size_t count, uint8_t tx_data[8])
 {
-  if (motor != NULL)
+  if (motors == NULL || tx_data == NULL || count == 0U)
   {
-    (void)PeripheralGuardDisable(&motor->guard);
-  }
-}
-
-/**
- * @brief 按电机ID打包LK四电机电流控制帧
- * @param motors LK电机对象指针数组
- * @param motor_count 数组长度
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void LkMotorPackCurrentGroup(LkMotor *const motors[], uint8_t motor_count,
-                             uint8_t tx_data[8])
-{
-  if (tx_data == NULL)
-  {
-    return;
+    return false;
   }
 
-  memset(tx_data, 0, 8);
-  if (motors == NULL)
-  {
-    return;
-  }
+  memset(tx_data, 0, 8U);
+  bool any_matched = false;
+  bool estop = PeripheralManagerIsEmergencyStopped();
 
-  for (uint8_t i = 0; i < motor_count; i++)
+  for (size_t i = 0U; i < count; ++i)
   {
-    LkMotor *motor = motors[i];
-    if (motor == NULL || motor->state.id == 0U ||
-        motor->state.id > kLkMotorMaxGroupCount)
+    LkMotor *m = motors[i];
+    if (m == NULL || m->motor_id < 1U || m->motor_id > 4U)
     {
       continue;
     }
+    any_matched = true;
 
-    int8_t dir = (motor->direction < 0) ? -1 : 1;
-    int16_t current =
-        (motor->state.is_enabled && PeripheralIsEnabled(&motor->guard))
-            ? (int16_t)(dir * LkMotorClampCurrent(motor->state.given_current_units))
-            : 0;
-    uint8_t offset = (uint8_t)((motor->state.id - 1U) * 2U);
-    tx_data[offset] = (uint8_t)(current & 0xFF);
-    tx_data[offset + 1] = (uint8_t)((uint16_t)current >> 8);
+    uint32_t saved = BspEnterCritical();
+    bool active = !estop && m->is_enabled && PeripheralIsEnabled(&m->guard);
+    int16_t cmd = active ? (int16_t)(m->direction * m->target_current_units) : 0;
+    BspExitCritical(saved);
+
+    size_t offset = (size_t)(m->motor_id - 1U) * 2U;
+    tx_data[offset] = (uint8_t)((uint16_t)cmd & 0xFFU);
+    tx_data[offset + 1U] = (uint8_t)((uint16_t)cmd >> 8U);
   }
+
+  return any_matched;
 }
 
-/**
- * @brief 直接按顺序打包4路LK电机电流单位值
- * @param current_units 4路电流单位值，顺序对应ID 1~4
- * @param tx_data 输出数据缓冲区，长度8字节
- */
-void LkMotorPackCurrentUnits4(const int16_t current_units[4],
-                              uint8_t tx_data[8])
+bool LkMotorGroupTransmit(BspFdcanBus *bus, LkMotor *const *motors, size_t count)
 {
-  if (current_units == NULL || tx_data == NULL)
+  if (bus == NULL)
   {
-    return;
+    return false;
   }
-
-  for (uint8_t i = 0; i < kLkMotorMaxGroupCount; i++)
+  uint8_t tx_data[8];
+  if (!LkMotorPackGroup(motors, count, tx_data))
   {
-    int16_t current = LkMotorClampCurrent(current_units[i]);
-    tx_data[i * 2U] = (uint8_t)(current & 0xFF);
-    tx_data[i * 2U + 1U] = (uint8_t)((uint16_t)current >> 8);
+    return false;
   }
+  return BspFdcanTransmit(bus, kLkMotorGroupTxId, tx_data, 8U);
 }

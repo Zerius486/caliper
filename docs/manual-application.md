@@ -1,157 +1,119 @@
-# 应用开发
+# 应用开发手册
 
-## 工程结构
+## 1. 分层架构与任务模型
 
-`stm32.toml` 由 `stm32cube_cli`（`stm32 gen`，`>= v1.1.0`）在 `generated/` 生成 HAL 配置、外设/DMA/MPU 初始化、`NOLOAD` 段冷启动清零与链接脚本（FreeRTOS 下默认 `_Min_Heap_Size = 0x0`）；`board/board_main.c` 负责调用 `board_init()` 并启动 FreeRTOS，`third_party/` 提供 FreeRTOS；Caliper 分为四层（详见[系统总体架构图](system_architecture.pdf)，`caliper/inc/` 与 `caliper/src/` 下对称组织 `bsp`、`device`、`algorithm`、`app`）：
+`stm32.toml` 由 `stm32cube_cli`（`stm32 gen`，`v1.1.0`）生成 `generated/` 内的 HAL、时钟、MPU、DMA、分级 NVIC 与 `linker.ld`；`CMakeLists.txt` 将自研代码按依赖单向隔离为 5 个静态库：
 
-| 层 | 职责 |
+| 静态库 | 职责与依赖边界 |
 | --- | --- |
-| BSP | UART、FDCAN、SPI、IWDG、流缓存、DMA（`RAM_D2` Non-Cacheable）与计时封装 |
-| Device | 电机、遥控器、IMU 驱动与统一外设守护状态机 |
-| Algorithm | 通用控制、估计、滤波、运动学及辨识算法 |
-| Application | 设备配置、通信协议、任务调度与机器人控制逻辑 |
+| `caliper_alg` | 纯 C11 算法与基础设施（`alg_*`），零 HAL/BSP/Device/App/FreeRTOS 可见性 |
+| `caliper_bsp` | 唯一直接调用 STM32 HAL / 寄存器的硬件抽象层（`bsp_*`） |
+| `caliper_dev` | 纯执行器/传感器驱动与紧缩守护状态机（`dev_*`），不嵌入控制律、不依赖 FreeRTOS |
+| `caliper_seria` | 无整车依赖的轻量 `seria` Custom Struct 双向通信复用层 |
+| `caliper_app` | 原生 FreeRTOS 5 任务调度、整车监督逻辑、裁判系统与 `vernier` 视觉协议 |
 
-Device 使用 BSP 通信，也可组合算法；Application 组织设备和控制流程。通用算法不依赖设备型号或应用协议。
+### 原生 FreeRTOS 五静态任务（`.dtcmram`）
 
-启动顺序为外设初始化、内核初始化、`AppConfigInit()`、创建任务、启动调度器，随后执行各任务的 `TaskInit()` 和 `TaskLoop()`。`app_task.c` 用 `osDelayUntil()` 周期调度，当前 RTOS tick 为 1 ms。
+`board/board_rtos.c` 直接使用原生 FreeRTOS 静态分配（无 `cmsis_os2` 抽象层），全部栈与 TCB 置于 0 等待周期 `DTCM`：
 
-常规开发修改 `app_config.h/.c`、`app_robot.c`、`app_protocol.h/.c`，机构复杂时可拆分应用文件。裁判系统解析位于 `app_referee.h/.c`。当前 `ManagerTaskInit()` / `ManagerTaskLoop()` 已接入 `PeripheralManager` 轮询、关键外设急停联锁与 500 ms 硬件看门狗（`BspIwdgInit(500U)` / `BspIwdgFeed()`，`DEBUG` 调试暂停时自动冻结计数），其余三个任务循环为空，实际设备、控制逻辑和通信接收回调仍需由应用接入。
+| 任务 | 优先级 | 栈深（字 / 字节） | 周期 / 触发方式 | 职责 |
+| --- | :---: | :---: | --- | --- |
+| `Supervisor` | `tskIDLE_PRIORITY + 8` | 512w / 2048 B | 5 ms（`xTaskDelayUntil`） | 总线自愈、外设超时轮询、真锁存急停审核、心跳门控 IWDG |
+| `Gimbal` | `tskIDLE_PRIORITY + 6` | 1024w / 4096 B | 1 ms（`xTaskDelayUntil`） | IMU AHRS 解算、云台闭环与视觉自瞄 |
+| `Chassis` | `tskIDLE_PRIORITY + 4` | 768w / 3072 B | 1 ms（`xTaskDelayUntil`） | 底盘运动学、速度融合与功率分配 |
+| `Shoot` | `tskIDLE_PRIORITY + 4` | 512w / 2048 B | 1 ms（`xTaskDelayUntil`） | 摩擦轮、拨弹与热量控制 |
+| `Comm` | `tskIDLE_PRIORITY + 2` | 512w / 2048 B | ISR 通知 + 10 ms 兜底 | 裁判系统解包（`RefereeUpdate`）与 30 Hz TX 限频队列发送 |
 
-## 1. 配置外设与机构
+启动顺序：`board_init()` → `BspBoardInit()`（捕获复位源、开启 `BKPSRAM` 与独立 Fault 异常）→ `BspTimeInit()`（DWT）→ `BoardRtosInit()`（含 `AppConfigInit()` 与 5 任务创建）→ `vTaskStartScheduler()`。`SupervisorTaskInit()` 完成后通过 `EventGroup` 释放 `kAppStartupBitSupervisorReady` 屏障，其余 4 个任务随后进入各自 `Init()` 与循环。
 
-通过根目录 `stm32.toml` 配置引脚、时钟、CAN、UART、SPI 与 DMA，修改后执行 `stm32 gen` 重新生成 `generated/`。在 `app_config.h/.c` 中定义板卡角色、控制来源、任务周期和机构参数，并声明需要共享的设备对象。
+## 2. 硬件内存、Cache 与安全联锁（DM-MC02 v1.0）
 
-普通自定义串口优先使用 UART1、UART7、UART10；UART2/3 用于 RS485，UART5 用于 DT7，按实际硬件用途分配。仅填写串口句柄不会自动注册接收回调。
+- **MPU 与零初始化**：`stm32.toml` 声明式配置 `RAM_D2`（`0x30000000`, `32 KB`）为 Normal Non-Cacheable，`0x00000000`（`32 B`）为 NULL 指针保护区，外部 `0x60000000–0x9FFFFFFF` 为 `NO_ACCESS + XN`。仅原始 DMA 收发数组置于 `.dma_buffer`（32 B 对齐），控制结构体留在 `.bss`。
+- **24 V 加热片故障硬急断与 `BKPSRAM` 黑匣子**：`board_main.c` 在任意 Fault / 栈溢出 / 内存分配失败 / `configASSERT` 时均执行 `BspBoardEmergencySafeOff()`（立即关断 `TIM3_CH4` 并将 `PB01` 强制拉低，防 24 V 加热电阻过热）并写入 `BKPSRAM`（`.bkpsram_log`，热复位后可通过 `BspBlackboxRead()` 读回故障类型、任务名与 `CFSR/HFSR/BFAR/MMFAR`）。
+- **可控电源与按键**：`bsp_board.h` 提供 `BspBoardSetPowerOut1()`（`PC14`/CAN1 24 V）、`BspBoardSetPowerOut2()`（`PC13`/CAN2 24 V）、`BspBoardSetPower5V()`（`PC15`/外部 5 V）与 `BspBoardReadUserKey()`（`PA15` 低有效）。
+- **真锁存急停与心跳门控 IWDG**：关键外设故障或离线时 `SupervisorTaskLoop()` 立即触发 `PeripheralManagerEmergencyStopAll()` 并**保持锁存**，即使外设恢复在线也不会自动解封，必须显式调用 `AppSupervisorRequestClearEstop()` 且确认全部关键外设在线无故障后才放行。任一活跃任务超过 `heartbeat_timeout_ms` 未更新心跳时停止喂狗，由 IWDG1 触发硬件复位。
 
-在 `AppConfigInit()` 中直接调用 BSP、设备和算法初始化接口，注册 CAN/UART 接收回调，并调用 `PeripheralManagerRegister(&dev.guard, is_critical)` 登记外设守护。此函数在任务创建前执行；需要任务上下文的初始化放入相应 `TaskInit()`。
+## 3. 总线绑定与外设驱动接入
 
-方向、减速比和零位可以使用 `AppMotorConfig` 表达。应用按具体驱动反馈的轴侧定义，显式完成机构坐标转换；不要对驱动已经换算过的量重复应用减速比。
+### 3.1 FDCAN 总线与达妙（DM）电机
 
-### Cache 与 DMA 内存布局
-
-`stm32.toml` 通过 `[mpu.regions.*]` 与 `[linker.sections.*]`（`zero_init = true`）声明式配置内存保护与冷启动清零，由 `generated/board_periph.c` 中的 `board_core_init()` 在开启 `I-Cache` 与 `D-Cache` 前自动调用 `board_mpu_init()` 与 `board_zero_noload_sections()`：
-
-- `RAM_D2`（`0x30000000`，`32 KB`）被 MPU 配置为 **Normal Non-Cacheable**（`MPU_TEX_LEVEL1`、`Shareable`）；外部 `0x60000000–0x9FFFFFFF` 区域设为 `NO_ACCESS` + `XN` 防止推测访问引发 AXI 总线死锁。
-- 由 `stm32.toml` 生成的 `generated/linker.ld` 将 `.dma_buffer (NOLOAD)` 放置于 `RAM_D2`，将 `.dtcmram (NOLOAD)` 放置于 0 等待周期的 `DTCM`（`0x20000000`，`128 KB`，如 `g_bmi088`）；二者均开启 `zero_init = true`，确保冷启动清零并执行 `__DSB()`。**`bsp_uart` 与 `bsp_spi` 的控制元数据结构体（`g_uart_object` / `g_spi_object`）保留在 `.bss`（启动清零、可缓存），仅纯原始 DMA 收发数组置于 `.dma_buffer`（32 字节对齐）**。后续新增使用 DMA1/DMA2 的外设缓冲区时，务必只把纯原始缓冲区放入 `.dma_buffer` 段并按 32 字节对齐，切勿将控制元数据混入 `NOLOAD` 段（注意 `DMA1/DMA2` 不可访问 `DTCM`）。
-- 最小化 Bring-up Demo 覆写弱符号 `board_init()`，仅调用 `board_core_init()`、`board_gpio_init()` 与所需的单外设初始化接口（如 `board_init_fdcan3()`、`board_init_uart7()`），避免启用无关外设及其 DMA/NVIC 中断；`CMakeLists.txt` 通过 `OUTPUT_NAME` 为各 Demo 生成独立产物名（`bringup_zero.elf` / `bringup_motor.elf` / `bringup_axis.elf`）。
-
-### 外设使能与守护
-
-各电机、BMI088、DT7 及裁判系统均内嵌 `PeripheralGuard`（`dev_peripheral.h`，状态流转见[外设状态机设计图](peripheral_state_machine.pdf)）。初始化后外设默认处于待命流程；收到有效反馈（IMU 完成初始化/标定）后，需显式调用使能接口才允许输出非零控制量，未使能、离线或故障状态下控制/打包接口均自动归零输出。
-
-- 大疆电机：`DjiMotorEnable()` / `DjiMotorDisable()`，跨线程读取反馈使用 `DjiMotorGetSnapshot()`
-- 瓴控电机：`LkMotorEnable()` / `LkMotorDisable()`，跨线程读取反馈使用 `LkMotorGetSnapshot()`
-- 达妙电机：`DmMotorPackEnable()` / `DmMotorPackDisable()`，跨线程读取反馈使用 `DmMotorGetSnapshot()`
-- 遥控器：`Dt7GetSnapshot()` 原子读取摇杆、键鼠与守护状态
-- BMI088：`Bmi088ImuInit()` 支持先启加热（可选 `heater_warmup_timeout_ms` 预热等待）再执行标定；`Bmi088SetTempReadDivider()` 控制温度寄存器读取与恒温 PID 降频（默认 50 分频、首拍必读）；`Bmi088ImuGetQuaternion()` 读取无奇点 ESKF 四元数，`Bmi088ImuSetZuptEnabled()` 控制保守静止 ZUPT
-- 通用外设：`PeripheralGuardEnable()` / `PeripheralGuardDisable()`
-
-通过 `PeripheralManagerRegister(&dev.guard, is_critical)` 登记外设后，标记为 `is_critical = true` 的关键外设一旦故障或超时离线，`ManagerTaskLoop()` 会自动触发全局急停（`PeripheralManagerEmergencyStopAll()`）。
-
-### 达妙（DM）系列电机
-
-`dev_dm_motor.h` 支持 `J4310`、`J4340`、`J6248P`、`J8009P`、`J10010L` 五款预设型号，复用 MIT、位置速度、速度及力位混控模式的控制帧与反馈解析：
+执行器不再依赖全局弱回调，初始化时直接绑定 `BspFdcanBus *`，由 `bsp_fdcan` 16 槽 RX 分发表按 `(id, mask)` 自动投递：
 
 ```c
-DmMotor motor;
-DmMotorInit(&motor, kDmMotorTypeJ4340, kDmMotorModeMit, 1U, 0x11U);
+BspFdcanBus *can3 = BspFdcanInit(kBspFdcan3, &hfdcan3);
 
-// 收到反馈就绪后打包使能帧并发送
-uint8_t tx_data[8];
-DmMotorPackEnable(&motor, tx_data);
+DmMotor pitch;
+DmMotorConfig cfg = {
+    .name = "gimbal_pitch",
+    .bus = can3,
+    .type = kDmMotorTypeJ4340,
+    .mode = kDmMotorModeMit,
+    .tx_id = 0x02U,
+    .master_id = 0x12U,
+    .direction = -1,
+    .timeout_ms = kPeripheralDefaultTimeoutMotorMs,
+    .limits = NULL, // 使用型号预设；实机如改过 PMAX/VMAX/TMAX 请传入自定义 limits
+};
+DmMotorInit(&pitch, &cfg);
+PeripheralManagerRegister(&pitch.guard, true);
 
-motor.state.given_torque = 2.0f;
-motor.state.kp = 0.0f;
-motor.state.kd = 0.0f;
-DmMotorPackMit(&motor, tx_data);
-// 使用 DmMotorTxId(&motor) 发送
+// 1 kHz 控制周期内：
+MotorFeedback fb;
+DmMotorGetFeedback(&pitch, &fb); // 无锁 Seqlock 读取统一快照
+DmMotorService(&pitch, want_enable, clear_fault_req, now_ms);
+if (want_enable && PeripheralIsEnabled(&pitch.guard))
+{
+  DmMotorSendMit(&pitch, 0.0f, 0.0f, 0.0f, 0.0f, torque_nm);
+}
 ```
 
-`DmMotorUpdate()` 按达妙反馈高 4 位解析 `error_code`（仅 `0x00` 失能、`0x01` 使能为正常态；`0x02`–`0x07` 识别/编码器错误及 `>= 0x08` 硬件故障均通过 `DmMotorErrorIsFault()` 触发 `PeripheralGuardTriggerFault()`）。`DmMotorFloatToUint()` 采用四舍五入量化（`0.0f` 精确映射至中点 `0x8000` / `0x800`）。四个模式打包函数在未使能、离线或故障状态下均输出安全零值。通用单电机服务状态机可复用 `DmMotorServiceStep()`（在 Fault / Offline / Disable 分支均清零 `has_enable_tx`，避免恢复时白等重试周期）。
+达妙反馈 `ERR` 仅 `0x00`（失能）与 `0x01`（使能）为正常态，`0x02`–`0x0F` 均触发 `Fault`；`DmMotorRequestEnable()` 严格等待总线回帧 `ERR == 0x01` 后才由 `PeripheralGuardConfirmEnabled()` 进入 `Enabled`。支持五款预设型号与全部四种控制模式（`DmMotorSendMit` / `DmMotorSendPosVel` / `DmMotorSendVel` / `DmMotorSendForcePos`）：
 
-各型号默认协议量程预设（可通过 `DmMotorGetDefaultLimits()` 查询）：
+| 型号枚举 | 电机型号 | `PMAX` (rad) | `VMAX` (rad/s) | `TMAX` (N·m) |
+| --- | --- | :---: | :---: | :---: |
+| `kDmMotorTypeJ4310` | DM-J4310 | 12.5 | 30.0 | 10.0 |
+| `kDmMotorTypeJ4340` | DM-J4340 | 12.5 | 8.0 | 28.0 |
+| `kDmMotorTypeJ6248P` | DM-J6248P | 12.5 | 20.0 | 120.0 |
+| `kDmMotorTypeJ8009P` | DM-J8009P | 12.5 | 45.0 | 54.0 |
+| `kDmMotorTypeJ10010L` | DM-J10010L | 12.5 | 25.0 | 200.0 |
 
-| 型号枚举 | 常见电机型号 | `PMAX` (rad) | `VMAX` (rad/s) | `TMAX` (Nm) | 备注 |
-| --- | --- | :---: | :---: | :---: | --- |
-| `kDmMotorTypeJ4310` | DM-J4310 | 12.5 | 30.0 | 10.0 | 24V 默认 |
-| `kDmMotorTypeJ4340` | DM-J4340 (DM4340) | 12.5 | 8.0 | 28.0 | 24V 默认（48V 版 `VMAX` 通常为 `10.0`） |
-| `kDmMotorTypeJ6248P` | DM-J6248P (DM6248) | 12.5 | 20.0 | 120.0 | 常见固件预设；使能前务必与上位机核对 |
-| `kDmMotorTypeJ8009P` | DM-J8009P | 12.5 | 45.0 | 54.0 | 24V/48V 默认 |
-| `kDmMotorTypeJ10010L` | DM-J10010L (DM10010L) | 12.5 | 25.0 | 200.0 | 协议 `TMAX` 默认 200 Nm（机械峰值约 120 Nm） |
+### 3.2 大疆（DJI）与瓴控（LK）电机
 
-接入实机前务必使用达妙调试助手读取电机端 `PMAX`、`VMAX`、`TMAX` 寄存器（尤其是 `DM4340` 48V、`DM6248P` 与 `DM10010L`）；若与预设不同，请调用 `DmMotorSetLimits(&motor, &limits)` 原子更新（三项均须有限且 `> 0`，修改 `position_max` 时会自动重置多圈展开状态）。命令编码与所有模式的反馈解码共用这组量程。协议量程不等于额定或峰值力矩，实际输出限幅由应用按电机规格与机构要求设置。
-
-反馈和目标使用输出轴侧的 rad、rad/s、Nm，不再重复换算电机内部减速比。原有无型号参数的 `DmMotorTorqueToCurrentUnits()`、`DmMotorCurrentUnitsToTorque()` 保留 J4310 兼容；跨型号力位混控限流换算请使用 `DmMotorTorqueToCurrentUnitsFor()` / `DmMotorCurrentUnitsToTorqueFor()`（按 `motor->limits.torque_max` 线性缩放）；MIT 控制直接填写 `given_torque`。
-
-帧格式依据达妙官方公开协议及 [DM-J8009P-2EC V1.0 手册](https://github.com/enactic/damiao/blob/main/website/i18n/en/docusaurus-plugin-content-docs/current/products/hardware/dm-j8009p-2ec-v1.0.mdx)，量程可由电机端配置，需与实机一致。力位混控模式是否可用取决于电机固件版本。
-
-## 2. 实现周期控制
-
-在 `app_robot.c` 中实现以下四组接口：
+`DjiMotor` 已彻底解耦内部控制律，作为纯粹执行器接收 SI 电流目标（A）并输出统一 `MotorFeedback`：
 
 ```c
-uint32_t ManagerTaskInit(void);
-void ManagerTaskLoop(void);
-uint32_t GimbalTaskInit(void);
-void GimbalTaskLoop(void);
-uint32_t ChassisTaskInit(void);
-void ChassisTaskLoop(void);
-uint32_t ShootTaskInit(void);
-void ShootTaskLoop(void);
+DjiMotor wheel[4];
+// 分别以 DjiMotorInit(&wheel[i], &cfg) 绑定至 BspFdcanBus
+DjiMotorSetCurrent(&wheel[i], target_ampere);
+DjiMotor *group[4] = {&wheel[0], &wheel[1], &wheel[2], &wheel[3]};
+DjiMotorGroupTransmit(can1, 0x200U, group, 4U); // 非 Enabled/离线/故障电机自动打包为 0
 ```
 
-初始化返回任务周期（ms）。默认从 `g_app_task_config` 读取（Manager 默认 10 ms，Gimbal / Chassis / Shoot 默认 1 ms）。算法 `sampling_time` 使用秒，与实际调用周期一致。
+`LkMotor` 同理支持 `LkMotorInit()`、`LkMotorSetCurrentUnits()` / `LkMotorSetTorqueNm()`、`LkMotorRequestClearFault()`（`0x9B`）与受守护保护的 `LkMotorGroupTransmit()`（`0x280`）。
 
-典型控制顺序：
+### 3.3 BMI088 纯传感器驱动 + `alg_imu_ahrs`
 
-```text
-读取设备反馈 → 机构坐标转换 → 滤波/估计
-→ 读取目标与状态 → 轨迹/运动学 → PID/前馈/DOB
-→ 电流限幅/功率分配 → 发送 → 执行量跟踪
-```
-
-控制器与滤波器通过 C 对象和函数自由组合。目标、反馈和限幅需对应同一坐标与单位。PID 的 `output_max` 必须为正；`integral_max` 为积分输出幅值上限（与 `output` 同量纲，不随 `ki` 变化），限幅饱和状态可直接读取 `pid.is_saturated` 与 `pid.raw_output`。
-
-### 舵轮驱动速度修正
-
-`alg_motion.h` 提供 `SteerSpeedCorrect()`，按实际舵角误差进行三次余弦修正。先生成舵角和轮速目标，再修正驱动速度：
+`dev_bmi088` 仅负责 SPI2 阻塞自检、2/3 阶段异步 DMA 采样（`Bmi088TriggerAsyncRead()`）、`TEMP_MSB == 0x80` 无效温过滤、连续错误迟滞（默认 5 次）与单边防饱和 24 V 加热控制（`Bmi088ServiceHeater()`）；姿态融合完全位于纯 C11 `alg_imu_ahrs`：
 
 ```c
-// chassis与setpoint已初始化，angle为同一坐标中的四轮实际舵角。
-float drive_speed[4];
-ChassisSetWheelAngleFeedback(&chassis, angle);
-ChassisSetVelocity(&chassis, vx, vy, omega);
-SteerSetpointUpdate(&setpoint, &chassis, wheel_acceleration, steer_rate,
-                    switch_hysteresis, sampling_time);
-SteerSpeedCorrect(&chassis.state, angle, angle_scale, drive_speed);
+Bmi088Sample raw;
+if (Bmi088GetSample(&g_imu_sensor, &raw))
+{
+  ImuAhrsUpdate(&g_imu_ahrs, raw.accel_mps2, raw.gyro_rad_s, dt);
+  Bmi088ServiceHeater(&g_imu_sensor);
+}
 ```
 
-将 `drive_speed[i]` 换算为对应电机的目标角速度，舵向位置环使用 `chassis.state.wheel_angle[i]`。不使用协调目标生成时，用 `ChassisUpdateState()` 替换 `SteerSetpointUpdate()`。
+### 3.4 遥控器、裁判系统与视觉协议
 
-`angle_scale` 即可调参数 a，通常从 1 开始，0 表示不衰减。修正后轮速不写回协调规划状态；反馈舵角应每周期更新，且不能用目标舵角代替实际值。
+- **DT7 (`dev_dji_dt7`)**：非单例对象，绑定 `BspUartInit(kBspUart5, &huart5, ...)`，内置 18 B 环形帧重组与 5 ms 间隔同步复位，通过 `Dt7GetSnapshot()` 无锁读取摇杆、键鼠与 `uint16_t key_mask`。
+- **裁判系统 (`app_referee`)**：通过 `RefereeInit(&g_referee, port, port)` 自动登记 `PeripheralGuard` 与 `AlgRingBuf` 接收回调；`CommTaskLoop()` 调用 `RefereeUpdate()` 解包与 `RefereeServiceTx()` 按 $\le 30\ \mathrm{Hz}$（34 ms 间隔）发送 `RefereeQueueTx()` 队列。业务任务使用 `RefereeGet*()` 原子读取快照。通过 `-DREFEREE_MODE=RMUC` 切换超级对抗赛结构体位域（默认 `RMUL`）。
+- **视觉协议 (`app_protocol`)**：通过 `VisionProtocolInit(port)` 绑定 `USART10`（921600 bps，拒绝 RS485 无回退）；`VisionProtocolSampleCommand(&cmd, 0.015f)` 基于 DWT 周期实现微秒级运动学外推；`VisionProtocolUpdateFromFluImu()` 使用 `BodyGyroToEulerRate()` 执行严格 ZYX 欧拉角速度投影。
 
-### 任务分工
+## 4. 三套单轴 Bring-up Demo
 
-单板可在四个任务中实现各机构；双板分别配置云台板和底盘板，使用协议传递所需目标与状态。`AppBoardRole` 和 `AppControlSource` 不包含自动切换逻辑，切换规则在任务业务中实现。
+通过 `-DCALIPER_APP_MODE=...` 切换编译，共享 `demos/bringup_common/` 底座（自动初始化 `board_dma_init()`、FDCAN3、UART7、`SeriaLink` 与 500 ms `IWDG`）：
 
-状态枚举、转移条件和进入/退出动作按机器人在应用层定义。底盘、云台和发射机构可以分别持有状态，通过目标和反馈协调；框架不要求统一状态树或事件队列。模式切换时的参考重建及控制器交接由应用负责。
-
-## 3. 定义通信协议
-
-在 `app_protocol.h` 定义消息结构和公共接口，在 `app_protocol.c` 实现帧同步、校验、字段解析及发送。
-
-现有视觉协议使用 `AB` 帧头、CRC16 和流缓存；`AppConfigInit()` 默认调用 `VisionProtocolInit()` 注册视觉 `PeripheralGuard`（非关键外设，`200 ms` 超时离线自动清零 `mode` 防止卡死自动开火）。`VisionProtocolRxCallback()` 需要绑定到视觉 UART 接收入口，业务任务通过 `VisionProtocolGetCommand()` 读取经有效性与原子快照保护的指令。发送通过 `VisionProtocolTransmitGimbalState()`，串口取自 `g_app_communication_config.vision_huart`。默认业务尚未执行这些绑定或周期发送。
-
-可使用 `bsp_stream.h` 处理分包/粘包，使用 `alg_crc.h` 校验。板间消息、调试观测和整定命令均由应用按需求定义。轻量台架调试可复用不依赖 `RobotSystem` 的 `app_seria_link.h/.c`（`AA 55` + 小端载荷 + `CRC16-Modbus LE`），并通过 `-DCALIPER_APP_MODE=BRINGUP_ZERO_DEMO|BRINGUP_MOTOR_DEMO|BRINGUP_AXIS_DEMO` 直接构建三套标准 Bring-up Demo（默认必带 `dm_err_code` 与 `TRQ_SAT` 通道）。
-
-裁判系统协议已按 **RoboMaster 2027 通信协议 V1.0.0** 适配（`0x0001`–`0x0311`，移除了已废弃的 `0x0102`、`0x0205`），通过 `RefereePackFrame()` 打包，或通过 `RefereeSend()` 打包并提交 UART DMA 发送。`RefereeSend()` 返回 `true` 表示已提交，不表示传输已完成；串口忙或提交失败时返回 `false`，后续发送时机由应用安排。高优先级控制任务读取裁判系统数据时应使用 `RefereeGet*()` 原子快照接口（如 `RefereeGetPowerHeat()`、`RefereeGetRobotState()`、`RefereeGetShootData()`、`RefereeGetInteractiveData()`），避免被 `Manager`（`osPriorityBelowNormal`）写入打断撕裂。默认按高校联盟赛（`RMUL`）编译，可通过 `cmake --preset Debug -DREFEREE_MODE=RMUC` 切换为高校超级对抗赛（`RMUC`），两套模式的差异（如 `0x0101`/`0x0209` 位域及飞镖/雷达专属命令）由 `REFEREE_MODE_RMUL` / `REFEREE_MODE_RMUC` 编译期隔离。
-
-## 4. 编译与测量
-
-根目录 `CMakeLists.txt` 递归收集 `board/` 与 `caliper/src/` 各层下的 C 文件，包含 `board/` 与 `caliper/inc/` 各层头文件。新增或删除源文件后，下次构建会自动重新配置 CMake；替换应用时确保每组任务只有一份强定义。
-
-编译命令及工具链见[README](../README.md#快速构建与烧录)。Debug 和 Release 输出分别位于 `build/Debug/`、`build/Release/`。
-
-测量用时使用 `bsp_profile.h`：先调用 `ProfileInit()`、`ProfileReset()`，再用 `ProfileBegin()`/`ProfileEnd()` 包围待测代码。结果为 CPU 周期，包含期间的中断和任务抢占；单次测量应短于 32 位计数器回绕周期。
-
-控制算法与系统辨识见[算法说明](algorithms.md)。
+- `BRINGUP_ZERO_DEMO`（`bringup_zero.elf`）：纯 `0xFD` 失能查询零位角与机械行程测算，绝不发使能/写零点帧；
+- `BRINGUP_MOTOR_DEMO`（`bringup_motor.elf`）：单电机速度闭环与纯力矩开环诊断，带使能前安全预检、`dm_err_code` 与 `TRQ_SAT` 通道；
+- `BRINGUP_AXIS_DEMO`（`bringup_axis.elf`）：带软限位护栏、重力/弹性前馈（`alg_gravity_comp`）与超限/超速/过温锁存保护的单轴串级闭环。

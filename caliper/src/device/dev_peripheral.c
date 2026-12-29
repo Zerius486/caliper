@@ -1,488 +1,471 @@
-/**
- * @file dev_peripheral.c
- * @brief 统一外设生命周期状态机与安全看门狗守护实现
- */
-
 #include "dev_peripheral.h"
 
-#include <stddef.h>
 #include <string.h>
 
 #include "bsp_critical.h"
-#include "stm32h7xx_hal.h"
+#include "bsp_time.h"
 
-typedef struct {
+typedef struct
+{
   PeripheralGuard *guards[kPeripheralMaxRegisteredCount];
   bool is_critical[kPeripheralMaxRegisteredCount];
   uint32_t count;
-  bool initialized;
-  bool emergency_stop_latched;
-} PeripheralRegistry;
+  volatile bool emergency_stop_latched;
+} PeripheralManagerState;
 
-static PeripheralRegistry g_peripheral_registry = {0};
+static PeripheralManagerState s_manager = {0};
 
-/* ========================================================================= */
-/* 单个外设守护对象 (PeripheralGuard) 实现                                    */
-/* ========================================================================= */
+static uint32_t PeripheralDefaultTimeout(PeripheralType type)
+{
+  switch (type)
+  {
+  case kPeripheralTypeMotorDji:
+  case kPeripheralTypeMotorDm:
+  case kPeripheralTypeMotorLk:
+    return kPeripheralDefaultTimeoutMotorMs;
+  case kPeripheralTypeImu:
+    return kPeripheralDefaultTimeoutImuMs;
+  case kPeripheralTypeRemote:
+    return kPeripheralDefaultTimeoutRemoteMs;
+  case kPeripheralTypeReferee:
+    return kPeripheralDefaultTimeoutRefereeMs;
+  case kPeripheralTypeVision:
+    return kPeripheralDefaultTimeoutVisionMs;
+  default:
+    return kPeripheralDefaultTimeoutMotorMs;
+  }
+}
 
-void PeripheralGuardInit(PeripheralGuard *guard, const char *name,
-                        PeripheralType type, uint32_t timeout_ms,
-                        void *device_ptr, const PeripheralOps *ops) {
-  if (guard == NULL) {
+static uint32_t PeripheralElapsedTick(uint32_t now_tick, uint32_t prev_tick)
+{
+  return now_tick - prev_tick;
+}
+
+static void PeripheralInvokeDisableLocked(PeripheralGuard *guard)
+{
+  if (guard->ops != NULL && guard->ops->on_disable != NULL)
+  {
+    guard->ops->on_disable(guard->device_ptr);
+  }
+}
+
+static void PeripheralInvokeOfflineLocked(PeripheralGuard *guard)
+{
+  if (guard->ops != NULL)
+  {
+    if (guard->ops->on_offline != NULL)
+    {
+      guard->ops->on_offline(guard->device_ptr);
+    }
+    else if (guard->ops->on_disable != NULL)
+    {
+      guard->ops->on_disable(guard->device_ptr);
+    }
+  }
+}
+
+void PeripheralGuardInit(PeripheralGuard *guard, const char *name, PeripheralType type,
+                         uint32_t timeout_ms, void *device_ptr, const PeripheralOps *ops)
+{
+  if (guard == NULL)
+  {
     return;
   }
 
-  guard->name = (name != NULL) ? name : "unnamed_dev";
-  guard->type = type;
-  guard->state = kPeripheralStateProbing; // 绑定总线后初始进入握手自检态
-  guard->last_state = kPeripheralStateUninit;
-  guard->error_code = 0U;
-
-  // 根据外设类别分配默认超时阈值
-  if (timeout_ms > 0U) {
-    guard->timeout_ms = timeout_ms;
-  } else {
-    switch (type) {
-      case kPeripheralTypeMotorDji:
-      case kPeripheralTypeMotorDm:
-      case kPeripheralTypeMotorLk:
-        guard->timeout_ms = kPeripheralDefaultTimeoutMotorMs;
-        break;
-      case kPeripheralTypeRemote:
-        guard->timeout_ms = kPeripheralDefaultTimeoutRemoteMs;
-        break;
-      case kPeripheralTypeReferee:
-        guard->timeout_ms = kPeripheralDefaultTimeoutRefereeMs;
-        break;
-      case kPeripheralTypeImu:
-        guard->timeout_ms = kPeripheralDefaultTimeoutImuMs;
-        break;
-      case kPeripheralTypeVision:
-        guard->timeout_ms = kPeripheralDefaultTimeoutVisionMs;
-        break;
-      case kPeripheralTypeCustom:
-      default:
-        guard->timeout_ms = kPeripheralDefaultTimeoutMotorMs;
-        break;
-    }
-  }
-
-  uint32_t now_tick = HAL_GetTick();
+  uint32_t saved = BspEnterCritical();
+  memset(guard, 0, sizeof(*guard));
+  guard->name = (name != NULL) ? name : "unnamed";
+  guard->type = (uint8_t)type;
+  guard->state = (uint8_t)kPeripheralStateProbing;
+  guard->timeout_ms = (timeout_ms > 0U) ? timeout_ms : PeripheralDefaultTimeout(type);
   guard->reconnect_interval_ms = kPeripheralDefaultReconnectIntervalMs;
-  guard->last_rx_tick = now_tick;
-  guard->state_enter_tick = now_tick;
-  guard->last_probe_tick = 0U;
-  guard->rx_fps_counter = 0U;
-  guard->rx_fps = 0U;
-  guard->last_fps_tick = now_tick;
-  guard->has_rx_frame = false;
-  guard->has_state_enter_tick = true;
-  guard->has_probe_tick = false;
-  guard->has_fps_tick = true;
-
   guard->device_ptr = device_ptr;
-  if (ops != NULL) {
-    guard->ops = *ops;
-  } else {
-    memset(&guard->ops, 0, sizeof(PeripheralOps));
-  }
+  guard->ops = ops;
+  BspExitCritical(saved);
 }
 
-void PeripheralGuardFeed(PeripheralGuard *guard, uint32_t now_tick) {
-  if (guard == NULL) {
+void PeripheralGuardFeed(PeripheralGuard *guard, uint32_t now_tick)
+{
+  if (guard == NULL)
+  {
     return;
   }
 
-  bool trigger_resync = false;
-  uint32_t primask = BspEnterCritical();
-
+  uint32_t saved = BspEnterCritical();
   guard->last_rx_tick = now_tick;
-  guard->has_rx_frame = true;
-  guard->rx_fps_counter++;
+  guard->flags = (uint8_t)(guard->flags | kPeripheralFlagHasRx);
 
-  // 1. 如果当前处于离线失联态：说明报文恢复，触发重连与防暴冲重同步
-  if (guard->state == kPeripheralStateOffline) {
-    trigger_resync = true;
-    // 重同步后退回安全待命态（严禁直接跳到使能态）
-    guard->last_state = guard->state;
-    guard->state = kPeripheralStateDisabled;
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
-  } else if (guard->state == kPeripheralStateProbing) {
-    // 2. 如果当前处于握手自检态：首帧合法报文到达，握手通过，进入待命态
-    guard->last_state = guard->state;
-    guard->state = kPeripheralStateDisabled;
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
+  PeripheralState st = (PeripheralState)guard->state;
+  if (st == kPeripheralStateOffline)
+  {
+    guard->state = (uint8_t)kPeripheralStateDisabled;
+    guard->flags = (uint8_t)(guard->flags & (uint8_t)(~kPeripheralFlagHasProbe));
+    if (guard->ops != NULL && guard->ops->on_resync != NULL)
+    {
+      guard->ops->on_resync(guard->device_ptr);
+    }
   }
-
-  BspExitCritical(primask);
-
-  if (trigger_resync && guard->ops.on_resync != NULL) {
-    guard->ops.on_resync(guard->device_ptr);
+  else if (st == kPeripheralStateProbing && guard->type != (uint8_t)kPeripheralTypeImu)
+  {
+    guard->state = (uint8_t)kPeripheralStateDisabled;
   }
+  BspExitCritical(saved);
 }
 
-static inline uint32_t PeripheralElapsedTick(uint32_t now_tick,
-                                             uint32_t past_tick) {
-  int32_t diff = (int32_t)(now_tick - past_tick);
-  return (diff > 0) ? (uint32_t)diff : 0U;
-}
-
-void PeripheralGuardUpdate(PeripheralGuard *guard, uint32_t now_tick) {
-  if (guard == NULL) {
+void PeripheralGuardUpdate(PeripheralGuard *guard, uint32_t now_tick)
+{
+  if (guard == NULL)
+  {
     return;
   }
 
-  bool trigger_offline = false;
   bool trigger_probe = false;
-  uint32_t primask = BspEnterCritical();
+  void (*probe_fn)(void *) = NULL;
+  void *dev_ptr = NULL;
 
-  if (!guard->has_state_enter_tick) {
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
-  }
+  uint32_t saved = BspEnterCritical();
+  PeripheralState st = (PeripheralState)guard->state;
 
-  // 1. 通信离线超时检测（排除 Uninit、Fault 以及已处于 Offline 的外设）
-  if (guard->state != kPeripheralStateUninit &&
-      guard->state != kPeripheralStateOffline &&
-      guard->state != kPeripheralStateFault) {
-    // 若已收过报文则按 last_rx_tick 计时；若尚在 Probing 且未收到首帧，则按入态时间计时以允许 Probing 超时转入 Offline
-    uint32_t reference_tick =
-        guard->has_rx_frame ? guard->last_rx_tick : guard->state_enter_tick;
-    if (PeripheralElapsedTick(now_tick, reference_tick) > guard->timeout_ms) {
-      guard->last_state = guard->state;
-      guard->state = kPeripheralStateOffline;
-      guard->state_enter_tick = now_tick;
-      guard->has_state_enter_tick = true;
-      trigger_offline = true;
-    }
-  }
-
-  // 2. 离线状态下的低频重连探测脉冲（5~10Hz）
-  if (guard->state == kPeripheralStateOffline) {
-    if (!guard->has_probe_tick ||
-        PeripheralElapsedTick(now_tick, guard->last_probe_tick) >=
-            guard->reconnect_interval_ms) {
+  if (st != kPeripheralStateUninit && st != kPeripheralStateOffline && st != kPeripheralStateFault)
+  {
+    bool has_rx = (guard->flags & kPeripheralFlagHasRx) != 0U;
+    if (has_rx && PeripheralElapsedTick(now_tick, guard->last_rx_tick) > guard->timeout_ms)
+    {
+      guard->state = (uint8_t)kPeripheralStateOffline;
       guard->last_probe_tick = now_tick;
-      guard->has_probe_tick = true;
-      trigger_probe = true;
+      guard->flags = (uint8_t)(guard->flags | kPeripheralFlagHasProbe);
+      // 在临界区内原子执行快速归零钩子，杜绝状态机与驱动 is_enabled 撕裂
+      PeripheralInvokeOfflineLocked(guard);
     }
   }
-
-  // 3. 实时接收帧率计算（以 1000ms 为窗口统计）
-  if (!guard->has_fps_tick) {
-    guard->last_fps_tick = now_tick;
-    guard->has_fps_tick = true;
-  } else if (PeripheralElapsedTick(now_tick, guard->last_fps_tick) >= 1000U) {
-    guard->rx_fps = guard->rx_fps_counter;
-    guard->rx_fps_counter = 0U;
-    guard->last_fps_tick = now_tick;
-  }
-
-  BspExitCritical(primask);
-
-  if (trigger_offline) {
-    // 触发安全保护动作：输出强制归零、清空积分
-    if (guard->ops.on_offline != NULL) {
-      guard->ops.on_offline(guard->device_ptr);
-    } else if (guard->ops.on_disable != NULL) {
-      guard->ops.on_disable(guard->device_ptr);
+  else if (st == kPeripheralStateOffline)
+  {
+    bool has_probe = (guard->flags & kPeripheralFlagHasProbe) != 0U;
+    if (!has_probe ||
+        PeripheralElapsedTick(now_tick, guard->last_probe_tick) >= guard->reconnect_interval_ms)
+    {
+      guard->last_probe_tick = now_tick;
+      guard->flags = (uint8_t)(guard->flags | kPeripheralFlagHasProbe);
+      if (guard->ops != NULL && guard->ops->on_reconnect_probe != NULL)
+      {
+        trigger_probe = true;
+        probe_fn = guard->ops->on_reconnect_probe;
+        dev_ptr = guard->device_ptr;
+      }
     }
   }
+  BspExitCritical(saved);
 
-  if (trigger_probe && guard->ops.on_reconnect_probe != NULL) {
-    guard->ops.on_reconnect_probe(guard->device_ptr);
+  if (trigger_probe && probe_fn != NULL)
+  {
+    probe_fn(dev_ptr);
   }
 }
 
-void PeripheralGuardNotifyProbingPassed(PeripheralGuard *guard) {
-  if (guard == NULL) {
+void PeripheralGuardNotifyProbingPassed(PeripheralGuard *guard)
+{
+  if (guard == NULL)
+  {
     return;
   }
-  uint32_t now_tick = HAL_GetTick();
-  uint32_t primask = BspEnterCritical();
-  if (guard->state == kPeripheralStateProbing) {
-    guard->last_state = guard->state;
-    guard->state = kPeripheralStateCalibrating;
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
+  uint32_t saved = BspEnterCritical();
+  if ((PeripheralState)guard->state == kPeripheralStateProbing)
+  {
+    guard->state = (uint8_t)kPeripheralStateCalibrating;
   }
-  BspExitCritical(primask);
+  BspExitCritical(saved);
 }
 
-void PeripheralGuardNotifyCalibrated(PeripheralGuard *guard) {
-  if (guard == NULL) {
+void PeripheralGuardNotifyCalibrated(PeripheralGuard *guard)
+{
+  if (guard == NULL)
+  {
     return;
   }
-  uint32_t now_tick = HAL_GetTick();
-  uint32_t primask = BspEnterCritical();
-  if (guard->state == kPeripheralStateCalibrating ||
-      guard->state == kPeripheralStateProbing) {
-    guard->last_state = guard->state;
-    guard->state = kPeripheralStateDisabled;
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
+  uint32_t saved = BspEnterCritical();
+  PeripheralState st = (PeripheralState)guard->state;
+  if (st == kPeripheralStateProbing || st == kPeripheralStateCalibrating)
+  {
+    guard->state = (uint8_t)kPeripheralStateDisabled;
   }
-  BspExitCritical(primask);
+  BspExitCritical(saved);
 }
 
-bool PeripheralGuardEnable(PeripheralGuard *guard) {
-  if (guard == NULL) {
+bool PeripheralGuardEnable(PeripheralGuard *guard)
+{
+  if (guard == NULL)
+  {
     return false;
   }
-
-  uint32_t primask = BspEnterCritical();
-  bool can_enable =
-      (guard->state == kPeripheralStateDisabled && guard->error_code == 0U &&
-       !g_peripheral_registry.emergency_stop_latched);
-  BspExitCritical(primask);
-
-  // 仅在安全待命态、无故障且未触发全局急停锁存时允许切入使能态
-  if (!can_enable) {
-    return false;
+  uint32_t saved = BspEnterCritical();
+  bool ok = ((PeripheralState)guard->state == kPeripheralStateDisabled) &&
+            (guard->error_code == 0U) && !s_manager.emergency_stop_latched;
+  if (ok)
+  {
+    guard->state = (uint8_t)kPeripheralStateEnabled;
   }
-
-  // 若注册了使能回调，在临界区外执行硬件使能指令（如达妙 0xFC）
-  if (guard->ops.on_enable != NULL) {
-    if (!guard->ops.on_enable(guard->device_ptr)) {
-      return false;
-    }
-  }
-
-  uint32_t now_tick = HAL_GetTick();
-  primask = BspEnterCritical();
-  bool still_valid =
-      (guard->state == kPeripheralStateDisabled && guard->error_code == 0U &&
-       !g_peripheral_registry.emergency_stop_latched);
-  if (still_valid) {
-    guard->last_state = guard->state;
-    guard->state = kPeripheralStateEnabled;
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
-  }
-  BspExitCritical(primask);
-
-  if (!still_valid && guard->ops.on_disable != NULL) {
-    guard->ops.on_disable(guard->device_ptr);
-  }
-  return still_valid;
+  BspExitCritical(saved);
+  return ok;
 }
 
-bool PeripheralGuardDisable(PeripheralGuard *guard) {
-  if (guard == NULL) {
+bool PeripheralGuardConfirmEnabled(PeripheralGuard *guard)
+{
+  if (guard == NULL)
+  {
     return false;
   }
-
-  uint32_t now_tick = HAL_GetTick();
-  uint32_t primask = BspEnterCritical();
-  if (guard->state == kPeripheralStateEnabled) {
-    guard->last_state = guard->state;
-    guard->state = kPeripheralStateDisabled;
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
+  uint32_t saved = BspEnterCritical();
+  PeripheralState st = (PeripheralState)guard->state;
+  bool ok = ((st == kPeripheralStateDisabled) || (st == kPeripheralStateEnabled)) &&
+            (guard->error_code == 0U) && !s_manager.emergency_stop_latched;
+  if (ok)
+  {
+    guard->state = (uint8_t)kPeripheralStateEnabled;
   }
-  BspExitCritical(primask);
+  BspExitCritical(saved);
+  return ok;
+}
 
-  if (guard->ops.on_disable != NULL) {
-    guard->ops.on_disable(guard->device_ptr);
+bool PeripheralGuardDisable(PeripheralGuard *guard)
+{
+  if (guard == NULL)
+  {
+    return false;
   }
+  uint32_t saved = BspEnterCritical();
+  if ((PeripheralState)guard->state == kPeripheralStateEnabled)
+  {
+    guard->state = (uint8_t)kPeripheralStateDisabled;
+  }
+  PeripheralInvokeDisableLocked(guard);
+  BspExitCritical(saved);
   return true;
 }
 
-void PeripheralGuardTriggerFault(PeripheralGuard *guard, uint32_t error_code) {
-  if (guard == NULL) {
+void PeripheralGuardTriggerFault(PeripheralGuard *guard, uint32_t error_code)
+{
+  if (guard == NULL)
+  {
     return;
   }
-
-  uint32_t now_tick = HAL_GetTick();
-  uint32_t primask = BspEnterCritical();
-  guard->error_code = (error_code != 0U) ? error_code : 1U;
-  if (guard->state != kPeripheralStateFault) {
-    guard->last_state = guard->state;
-    guard->state = kPeripheralStateFault;
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
-  }
-  BspExitCritical(primask);
-
-  // 故障发生，强制执行安全切断动作
-  if (guard->ops.on_disable != NULL) {
-    guard->ops.on_disable(guard->device_ptr);
-  } else if (guard->ops.on_offline != NULL) {
-    guard->ops.on_offline(guard->device_ptr);
-  }
+  uint32_t saved = BspEnterCritical();
+  guard->error_code = (error_code != 0U) ? error_code : 0xFFFFFFFFU;
+  guard->state = (uint8_t)kPeripheralStateFault;
+  PeripheralInvokeDisableLocked(guard);
+  BspExitCritical(saved);
 }
 
-bool PeripheralGuardClearFault(PeripheralGuard *guard) {
-  if (guard == NULL) {
+bool PeripheralGuardClearFault(PeripheralGuard *guard, uint32_t now_tick)
+{
+  if (guard == NULL)
+  {
     return false;
   }
-
-  uint32_t primask = BspEnterCritical();
-  bool is_fault = (guard->state == kPeripheralStateFault);
-  BspExitCritical(primask);
-
-  if (!is_fault) {
+  uint32_t saved = BspEnterCritical();
+  if ((PeripheralState)guard->state != kPeripheralStateFault)
+  {
+    BspExitCritical(saved);
     return true;
   }
 
-  // 调用硬件专属清错操作（如达妙 0xFB 清错帧）
-  if (guard->ops.on_clear_fault != NULL) {
-    if (!guard->ops.on_clear_fault(guard->device_ptr)) {
-      return false; // 清错指令未获确认，保持故障态
-    }
-  }
-
-  // 故障清除成功，必须退回 Disabled 待命态（严禁直接使能）
-  uint32_t now_tick = HAL_GetTick();
-  primask = BspEnterCritical();
-  if (guard->state == kPeripheralStateFault) {
-    guard->error_code = 0U;
-    guard->last_state = guard->state;
-    guard->state = kPeripheralStateDisabled;
-    guard->state_enter_tick = now_tick;
-    guard->has_state_enter_tick = true;
-  }
-  BspExitCritical(primask);
+  guard->error_code = 0U;
+  bool has_rx = (guard->flags & kPeripheralFlagHasRx) != 0U;
+  bool fresh =
+      has_rx && (PeripheralElapsedTick(now_tick, guard->last_rx_tick) <= guard->timeout_ms);
+  guard->state = (uint8_t)(fresh ? kPeripheralStateDisabled : kPeripheralStateOffline);
+  BspExitCritical(saved);
   return true;
 }
 
-const char *PeripheralGetStateName(PeripheralState state) {
-  switch (state) {
-    case kPeripheralStateUninit:
-      return "Uninitialized";
-    case kPeripheralStateProbing:
-      return "Probing";
-    case kPeripheralStateCalibrating:
-      return "Calibrating";
-    case kPeripheralStateDisabled:
-      return "Disabled";
-    case kPeripheralStateEnabled:
-      return "Enabled";
-    case kPeripheralStateOffline:
-      return "Offline";
-    case kPeripheralStateFault:
-      return "Fault";
-    default:
-      return "Unknown";
+const char *PeripheralGetStateName(PeripheralState state)
+{
+  switch (state)
+  {
+  case kPeripheralStateUninit:
+    return "UNINIT";
+  case kPeripheralStateProbing:
+    return "PROBING";
+  case kPeripheralStateCalibrating:
+    return "CALIBRATING";
+  case kPeripheralStateDisabled:
+    return "DISABLED";
+  case kPeripheralStateEnabled:
+    return "ENABLED";
+  case kPeripheralStateOffline:
+    return "OFFLINE";
+  case kPeripheralStateFault:
+    return "FAULT";
+  default:
+    return "UNKNOWN";
   }
 }
 
-/* ========================================================================= */
-/* 全局外设集中管理器 (PeripheralManager) 实现                                */
-/* ========================================================================= */
-
-void PeripheralManagerInit(void) {
-  uint32_t primask = BspEnterCritical();
-  g_peripheral_registry.initialized = true;
-  BspExitCritical(primask);
+void PeripheralManagerInit(void)
+{
+  // 幂等保留调度器启动前已登记的外设
 }
 
-void PeripheralManagerReset(void) {
-  uint32_t primask = BspEnterCritical();
-  memset(&g_peripheral_registry, 0, sizeof(PeripheralRegistry));
-  g_peripheral_registry.initialized = true;
-  BspExitCritical(primask);
+void PeripheralManagerReset(void)
+{
+  uint32_t saved = BspEnterCritical();
+  memset(&s_manager, 0, sizeof(s_manager));
+  BspExitCritical(saved);
 }
 
-bool PeripheralManagerRegister(PeripheralGuard *guard, bool is_critical) {
-  if (guard == NULL) {
+bool PeripheralManagerRegister(PeripheralGuard *guard, bool is_critical)
+{
+  if (guard == NULL)
+  {
     return false;
   }
 
-  uint32_t primask = BspEnterCritical();
-
-  // 避免重复注册
-  for (uint32_t i = 0; i < g_peripheral_registry.count; ++i) {
-    if (g_peripheral_registry.guards[i] == guard) {
-      g_peripheral_registry.is_critical[i] = is_critical;
-      BspExitCritical(primask);
+  uint32_t saved = BspEnterCritical();
+  for (uint32_t i = 0U; i < s_manager.count; ++i)
+  {
+    if (s_manager.guards[i] == guard)
+    {
+      s_manager.is_critical[i] = is_critical;
+      BspExitCritical(saved);
       return true;
     }
   }
+  if (s_manager.count >= (uint32_t)kPeripheralMaxRegisteredCount)
+  {
+    BspExitCritical(saved);
+    return false;
+  }
+  s_manager.guards[s_manager.count] = guard;
+  s_manager.is_critical[s_manager.count] = is_critical;
+  s_manager.count++;
+  BspExitCritical(saved);
+  return true;
+}
 
-  if (g_peripheral_registry.count >= kPeripheralMaxRegisteredCount) {
-    BspExitCritical(primask);
+bool PeripheralManagerUnregister(PeripheralGuard *guard)
+{
+  if (guard == NULL)
+  {
     return false;
   }
 
-  uint32_t idx = g_peripheral_registry.count;
-  g_peripheral_registry.guards[idx] = guard;
-  g_peripheral_registry.is_critical[idx] = is_critical;
-  g_peripheral_registry.count++;
-  BspExitCritical(primask);
-  return true;
-}
-
-void PeripheralManagerUpdateAll(uint32_t now_tick) {
-  for (uint32_t i = 0; i < g_peripheral_registry.count; ++i) {
-    PeripheralGuard *g = g_peripheral_registry.guards[i];
-    if (g != NULL) {
-      PeripheralGuardUpdate(g, now_tick);
+  uint32_t saved = BspEnterCritical();
+  for (uint32_t i = 0U; i < s_manager.count; ++i)
+  {
+    if (s_manager.guards[i] == guard)
+    {
+      uint32_t last = s_manager.count - 1U;
+      s_manager.guards[i] = s_manager.guards[last];
+      s_manager.is_critical[i] = s_manager.is_critical[last];
+      s_manager.guards[last] = NULL;
+      s_manager.is_critical[last] = false;
+      s_manager.count--;
+      BspExitCritical(saved);
+      return true;
     }
   }
-}
-
-bool PeripheralManagerIsAllCriticalOnline(void) {
-  for (uint32_t i = 0; i < g_peripheral_registry.count; ++i) {
-    if (g_peripheral_registry.is_critical[i]) {
-      const PeripheralGuard *g = g_peripheral_registry.guards[i];
-      if (g == NULL || !PeripheralIsOnline(g)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-bool PeripheralManagerHasCriticalFault(void) {
-  for (uint32_t i = 0; i < g_peripheral_registry.count; ++i) {
-    if (g_peripheral_registry.is_critical[i]) {
-      const PeripheralGuard *g = g_peripheral_registry.guards[i];
-      if (g != NULL && PeripheralIsFault(g)) {
-        return true;
-      }
-    }
-  }
+  BspExitCritical(saved);
   return false;
 }
 
-void PeripheralManagerEmergencyStopAll(void) {
-  uint32_t primask = BspEnterCritical();
-  g_peripheral_registry.emergency_stop_latched = true;
-  BspExitCritical(primask);
+void PeripheralManagerUpdateAll(uint32_t now_tick)
+{
+  PeripheralGuard *snapshot[kPeripheralMaxRegisteredCount];
+  uint32_t saved = BspEnterCritical();
+  uint32_t count = s_manager.count;
+  for (uint32_t i = 0U; i < count; ++i)
+  {
+    snapshot[i] = s_manager.guards[i];
+  }
+  BspExitCritical(saved);
 
-  for (uint32_t i = 0; i < g_peripheral_registry.count; ++i) {
-    PeripheralGuard *g = g_peripheral_registry.guards[i];
-    if (g != NULL && g->state == kPeripheralStateEnabled) {
-      PeripheralGuardDisable(g);
+  for (uint32_t i = 0U; i < count; ++i)
+  {
+    if (snapshot[i] != NULL)
+    {
+      PeripheralGuardUpdate(snapshot[i], now_tick);
     }
   }
 }
 
-void PeripheralManagerClearEmergencyStop(void) {
-  uint32_t primask = BspEnterCritical();
-  g_peripheral_registry.emergency_stop_latched = false;
-  BspExitCritical(primask);
+bool PeripheralManagerIsAllCriticalOnline(void)
+{
+  uint32_t saved = BspEnterCritical();
+  bool all_online = true;
+  for (uint32_t i = 0U; i < s_manager.count; ++i)
+  {
+    if (s_manager.is_critical[i] && !PeripheralIsOnline(s_manager.guards[i]))
+    {
+      all_online = false;
+      break;
+    }
+  }
+  BspExitCritical(saved);
+  return all_online;
 }
 
-bool PeripheralManagerIsEmergencyStopped(void) {
-  uint32_t primask = BspEnterCritical();
-  bool latched = g_peripheral_registry.emergency_stop_latched;
-  BspExitCritical(primask);
-  return latched;
+bool PeripheralManagerHasCriticalFault(void)
+{
+  uint32_t saved = BspEnterCritical();
+  bool has_fault = false;
+  for (uint32_t i = 0U; i < s_manager.count; ++i)
+  {
+    if (s_manager.is_critical[i] && PeripheralIsFault(s_manager.guards[i]))
+    {
+      has_fault = true;
+      break;
+    }
+  }
+  BspExitCritical(saved);
+  return has_fault;
 }
 
-uint32_t PeripheralManagerGetAbnormalCount(void) {
-  uint32_t count = 0U;
-  for (uint32_t i = 0; i < g_peripheral_registry.count; ++i) {
-    const PeripheralGuard *g = g_peripheral_registry.guards[i];
-    if (g != NULL) {
-      if (g->state == kPeripheralStateOffline || g->state == kPeripheralStateFault) {
-        count++;
+void PeripheralManagerEmergencyStopAll(void)
+{
+  uint32_t saved = BspEnterCritical();
+  s_manager.emergency_stop_latched = true;
+  for (uint32_t i = 0U; i < s_manager.count; ++i)
+  {
+    PeripheralGuard *g = s_manager.guards[i];
+    if (g != NULL)
+    {
+      if ((PeripheralState)g->state == kPeripheralStateEnabled)
+      {
+        g->state = (uint8_t)kPeripheralStateDisabled;
+      }
+      PeripheralInvokeDisableLocked(g);
+    }
+  }
+  BspExitCritical(saved);
+}
+
+void PeripheralManagerClearEmergencyStop(void)
+{
+  uint32_t saved = BspEnterCritical();
+  s_manager.emergency_stop_latched = false;
+  BspExitCritical(saved);
+}
+
+bool PeripheralManagerIsEmergencyStopped(void)
+{
+  return s_manager.emergency_stop_latched;
+}
+
+uint32_t PeripheralManagerGetAbnormalCount(void)
+{
+  uint32_t saved = BspEnterCritical();
+  uint32_t abnormal = 0U;
+  for (uint32_t i = 0U; i < s_manager.count; ++i)
+  {
+    PeripheralGuard *g = s_manager.guards[i];
+    if (g != NULL)
+    {
+      PeripheralState st = (PeripheralState)g->state;
+      if (st == kPeripheralStateOffline || st == kPeripheralStateFault)
+      {
+        abnormal++;
       }
     }
   }
-  return count;
+  BspExitCritical(saved);
+  return abnormal;
 }

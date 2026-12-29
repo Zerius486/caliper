@@ -1,52 +1,16 @@
 /**
  * @file bringup_zero_demo.c
- * @brief 标准单轴 DM 电机零位角与机械行程测算 Bring-up Demo（基于 app_seria_link）
- * @note
- * - 仅发送 0xFD 失能查询帧，绝不发 0xFC 使能 / MIT 力矩 / 0xFE 写零点帧。
- * - 默认必带 dm_err_code 遥测通道与 DM_ERR 状态位。
+ * @brief 标准单轴 DM 电机零位角与机械行程测算 Bring-up Demo（基于 bringup_common 与 app_seria_link）
+ * @note 仅发送 0xFD 失能查询帧，绝不发 0xFC 使能 / MIT 力矩 / 0xFE 写零点帧。
  */
-
-#include "FreeRTOS.h"
-#include "cmsis_os2.h"
-#include "task.h"
 
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
-#include "app_seria_link.h"
-#include "board_config.h"
-#include "bsp_fdcan.h"
-#include "dev_dm_motor.h"
-#include "dev_peripheral.h"
-
-#ifndef BRINGUP_CAN_HANDLE
-#define BRINGUP_CAN_HANDLE hfdcan3
-#endif
-#ifndef BRINGUP_UART_HANDLE
-#define BRINGUP_UART_HANDLE huart7
-#endif
-#ifndef BRINGUP_BOARD_CAN_INIT
-#define BRINGUP_BOARD_CAN_INIT board_init_fdcan3
-#endif
-#ifndef BRINGUP_BOARD_UART_INIT
-#define BRINGUP_BOARD_UART_INIT board_init_uart7
-#endif
-#ifndef BRINGUP_BAUDRATE
-#define BRINGUP_BAUDRATE kSeriaDefaultBaudrate
-#endif
-#ifndef BRINGUP_MOTOR_TYPE
-#define BRINGUP_MOTOR_TYPE kDmMotorTypeJ4310
-#endif
-#ifndef BRINGUP_MOTOR_TX_ID
-#define BRINGUP_MOTOR_TX_ID 0x02U
-#endif
-#ifndef BRINGUP_MOTOR_RX_ID
-#define BRINGUP_MOTOR_RX_ID 0x12U
-#endif
-
-static const float kRadToDeg = 57.2957795130823208768f;
+#include "alg_conversion.h"
+#include "bringup_common.h"
 
 enum
 {
@@ -76,7 +40,6 @@ typedef enum
 
 #pragma pack(push, 1)
 
-// 54 B 上行帧：2B head + 50B payload + 2B CRC16-Modbus LE（必带 dm_err_code）
 typedef struct
 {
   uint8_t head[2];      // {0xAA, 0x55}
@@ -93,17 +56,20 @@ typedef struct
   float dm_err_code;    // CH10: DM 原始错误码 (0..15)
   float temp_max;       // CH11: MOS/转子最高温度 (degC)
   uint32_t rx_count;    // CH12: 累计接收帧数
+  uint32_t drop_count;  // CH13: UART 发送丢帧数
   uint16_t crc16;       // CRC16-Modbus LE
 } BringupZeroTelemetryFrame;
 
 #pragma pack(pop)
 
-_Static_assert(sizeof(BringupZeroTelemetryFrame) == 54U,
-               "BringupZeroTelemetryFrame must be 54 bytes");
+_Static_assert(sizeof(BringupZeroTelemetryFrame) == 58U,
+               "BringupZeroTelemetryFrame must be 58 bytes");
 
-static DmMotor s_motor;
-static SeriaLink s_link;
-static volatile uint32_t s_rx_count = 0U;
+static const BringupAppSpec kZeroSpec = {
+    .task_name = "BringupZero",
+    .period_ms = kDemoLoopPeriodMs,
+    .motor_direction = 1,
+};
 
 static uint32_t s_last_rx_seen = 0U;
 static bool s_ever_online = false;
@@ -119,252 +85,178 @@ static bool s_sweep_inited = false;
 static float s_raw_rel_min = 0.0f;
 static float s_raw_rel_max = 0.0f;
 
-static const osThreadAttr_t s_task_attr = {
-    .name = "BringupZero",
-    .stack_size = 1024 * 4,
-    .priority = (osPriority_t)osPriorityNormal,
-};
-
-static float SanitizeFloat(float v)
+const BringupAppSpec *BringupGetSpec(void)
 {
-  return isfinite(v) ? v : 0.0f;
+  return &kZeroSpec;
 }
 
-static void ZeroCanRxCallback(uint32_t std_id, uint8_t *rx_buffer)
+void BringupOnInit(BringupContext *ctx)
 {
-  if (std_id != BRINGUP_MOTOR_RX_ID || rx_buffer == NULL)
+  (void)ctx;
+}
+
+void BringupOnStep(BringupContext *ctx, uint32_t now_ms)
+{
+  // 纯 0xFD 失能查询：零输出、不写零点 Flash
+  (void)DmMotorRequestDisable(&ctx->motor);
+
+  MotorFeedback fb = {0};
+  (void)DmMotorGetFeedback(&ctx->motor, &fb);
+  bool has_new_rx = (fb.rx_count != s_last_rx_seen);
+  s_last_rx_seen = fb.rx_count;
+
+  bool online = PeripheralIsOnline(&ctx->motor.guard) && fb.angle_initialized && (fb.rx_count > 0U);
+  bool dm_err = (fb.guard_state == kPeripheralStateFault) ||
+                ((fb.rx_count > 0U) && DmMotorErrorIsFault((uint8_t)fb.error_code));
+
+  if (online)
   {
-    return;
-  }
-  DmMotorUpdate(&s_motor, rx_buffer);
-  s_rx_count++;
-}
-
-static void ZeroUartRxCallback(uint8_t *rx_buffer, uint16_t rx_length)
-{
-  SeriaLinkFeedBytes(&s_link, rx_buffer, rx_length);
-}
-
-static void BringupZeroTask(void *argument)
-{
-  (void)argument;
-  uint8_t tx_data[8];
-
-  PeripheralManagerInit();
-  DmMotorInit(&s_motor, BRINGUP_MOTOR_TYPE, kDmMotorModeMit,
-              BRINGUP_MOTOR_TX_ID, BRINGUP_MOTOR_RX_ID);
-  DmMotorSetDirection(&s_motor, 1);
-  (void)PeripheralManagerRegister(&s_motor.guard, false);
-
-  FdcanInit(&BRINGUP_CAN_HANDLE, ZeroCanRxCallback);
-  (void)SeriaLinkInit(&s_link, &BRINGUP_UART_HANDLE, BRINGUP_BAUDRATE,
-                      ZeroUartRxCallback);
-
-  for (;;)
-  {
-    uint32_t now_ms = HAL_GetTick();
-    PeripheralManagerUpdateAll(now_ms);
-
-    // 纯 0xFD 失能查询：零输出、不写零点 Flash
-    DmMotorPackDisable(&s_motor, tx_data);
-    (void)FdcanTransmit(&BRINGUP_CAN_HANDLE, tx_data, 8U, BRINGUP_MOTOR_TX_ID);
-
-    uint32_t rx_now = s_rx_count;
-    bool has_new_rx = (rx_now != s_last_rx_seen);
-    s_last_rx_seen = rx_now;
-
-    DmMotorSnapshot snap = {0};
-    (void)DmMotorGetSnapshot(&s_motor, &snap);
-    bool online = PeripheralIsOnline(&s_motor.guard) &&
-                  snap.angle_initialized && (rx_now > 0U);
-    bool dm_err = (snap.guard_state == kPeripheralStateFault) ||
-                  (rx_now > 0U && DmMotorErrorIsFault(snap.error_code));
-
-    if (online)
+    s_ever_online = true;
+    if (s_zero_sampling && has_new_rx && isfinite(fb.single_turn_angle_rad))
     {
-      s_ever_online = true;
-      if (s_zero_sampling && has_new_rx && isfinite(snap.raw_angle))
+      s_zero_sample_sum += (double)fb.single_turn_angle_rad;
+      s_zero_sample_count++;
+      if (s_zero_sample_count >= kDemoZeroSampleTarget)
       {
-        s_zero_sample_sum += (double)snap.raw_angle;
-        s_zero_sample_count++;
-        if (s_zero_sample_count >= kDemoZeroSampleTarget)
-        {
-          s_zero_raw_rad = (float)(s_zero_sample_sum /
-                                   (double)s_zero_sample_count);
-          s_zero_set = true;
-          s_zero_sampling = false;
-          s_raw_rel_min = 0.0f;
-          s_raw_rel_max = 0.0f;
-          s_sweep_inited = true;
-        }
-      }
-
-      float raw_rel = snap.raw_angle - (s_zero_set ? s_zero_raw_rad : 0.0f);
-      if (isfinite(raw_rel))
-      {
-        if (!s_sweep_inited)
-        {
-          s_raw_rel_min = raw_rel;
-          s_raw_rel_max = raw_rel;
-          s_sweep_inited = true;
-        }
-        else
-        {
-          if (raw_rel < s_raw_rel_min)
-          {
-            s_raw_rel_min = raw_rel;
-          }
-          if (raw_rel > s_raw_rel_max)
-          {
-            s_raw_rel_max = raw_rel;
-          }
-        }
+        s_zero_raw_rad = (float)(s_zero_sample_sum / (double)s_zero_sample_count);
+        s_zero_set = true;
+        s_zero_sampling = false;
+        s_raw_rel_min = 0.0f;
+        s_raw_rel_max = 0.0f;
+        s_sweep_inited = true;
       }
     }
 
-    SeriaRxCommand cmd;
-    while (SeriaLinkPollCommand(&s_link, &cmd))
+    float raw_rel = fb.single_turn_angle_rad - (s_zero_set ? s_zero_raw_rad : 0.0f);
+    if (isfinite(raw_rel))
     {
-      if (cmd.cmd != (uint8_t)kSeriaCmdAction)
+      if (!s_sweep_inited)
       {
-        continue;
+        s_raw_rel_min = raw_rel;
+        s_raw_rel_max = raw_rel;
+        s_sweep_inited = true;
       }
-      switch ((BringupZeroActionId)cmd.param_id)
+      else
       {
-      case kZeroActionSampleZero:
-        if (online)
+        if (raw_rel < s_raw_rel_min)
         {
-          s_zero_sampling = true;
-          s_zero_sample_count = 0U;
-          s_zero_sample_sum = 0.0;
-        }
-        break;
-      case kZeroActionResetSweep:
-        if (online && isfinite(snap.raw_angle))
-        {
-          float raw_rel = snap.raw_angle - (s_zero_set ? s_zero_raw_rad : 0.0f);
           s_raw_rel_min = raw_rel;
-          s_raw_rel_max = raw_rel;
-          s_sweep_inited = true;
         }
-        else
+        if (raw_rel > s_raw_rel_max)
         {
-          s_raw_rel_min = 0.0f;
-          s_raw_rel_max = 0.0f;
-          s_sweep_inited = false;
+          s_raw_rel_max = raw_rel;
         }
-        break;
-      case kZeroActionToggleDir:
-        s_dir_inverted = !s_dir_inverted;
-        break;
-      case kZeroActionClearZero:
-        s_zero_sampling = false;
+      }
+    }
+  }
+
+  SeriaRxCommand cmd;
+  while (SeriaLinkPollCommand(&ctx->link, &cmd))
+  {
+    if (cmd.cmd != (uint8_t)kSeriaCmdAction)
+    {
+      continue;
+    }
+    switch ((BringupZeroActionId)cmd.param_id)
+    {
+    case kZeroActionSampleZero:
+      if (online)
+      {
+        s_zero_sampling = true;
         s_zero_sample_count = 0U;
         s_zero_sample_sum = 0.0;
-        s_zero_set = false;
-        s_zero_raw_rad = 0.0f;
+      }
+      break;
+    case kZeroActionResetSweep:
+      if (online && isfinite(fb.single_turn_angle_rad))
+      {
+        float raw_rel = fb.single_turn_angle_rad - (s_zero_set ? s_zero_raw_rad : 0.0f);
+        s_raw_rel_min = raw_rel;
+        s_raw_rel_max = raw_rel;
+        s_sweep_inited = true;
+      }
+      else
+      {
         s_raw_rel_min = 0.0f;
         s_raw_rel_max = 0.0f;
         s_sweep_inited = false;
-        break;
-      default:
-        break;
       }
+      break;
+    case kZeroActionToggleDir:
+      s_dir_inverted = !s_dir_inverted;
+      break;
+    case kZeroActionClearZero:
+      s_zero_sampling = false;
+      s_zero_sample_count = 0U;
+      s_zero_sample_sum = 0.0;
+      s_zero_set = false;
+      s_zero_raw_rad = 0.0f;
+      s_raw_rel_min = 0.0f;
+      s_raw_rel_max = 0.0f;
+      s_sweep_inited = false;
+      break;
+    default:
+      break;
     }
-
-    uint16_t status = (uint16_t)kZeroStatusDisOnly;
-    if (online)
-    {
-      status |= (uint16_t)kZeroStatusOnline;
-    }
-    if (s_zero_set)
-    {
-      status |= (uint16_t)kZeroStatusZeroSet;
-    }
-    if (s_zero_sampling)
-    {
-      status |= (uint16_t)kZeroStatusSampling;
-    }
-    if (s_sweep_inited)
-    {
-      status |= (uint16_t)kZeroStatusSweepOk;
-    }
-    if (s_dir_inverted)
-    {
-      status |= (uint16_t)kZeroStatusDirInv;
-    }
-    if (dm_err)
-    {
-      status |= (uint16_t)kZeroStatusDmErr;
-    }
-    if (s_ever_online && !online)
-    {
-      status |= (uint16_t)kZeroStatusLinkLost;
-    }
-
-    float dir_sign = s_dir_inverted ? -1.0f : 1.0f;
-    float zero_raw = s_zero_set ? s_zero_raw_rad : 0.0f;
-    float raw_rad = online ? snap.raw_angle : 0.0f;
-    float rel_rad = online ? (dir_sign * (raw_rad - zero_raw)) : 0.0f;
-    float travel_min =
-        s_sweep_inited ? (s_dir_inverted ? -s_raw_rel_max : s_raw_rel_min)
-                       : 0.0f;
-    float travel_max =
-        s_sweep_inited ? (s_dir_inverted ? -s_raw_rel_min : s_raw_rel_max)
-                       : 0.0f;
-    float temp_max =
-        (rx_now > 0U) ? fmaxf(snap.temperature_mos, snap.temperature_rotor)
-                      : 0.0f;
-
-    BringupZeroTelemetryFrame frame;
-    memset(&frame, 0, sizeof(frame));
-    frame.t_ms = now_ms;
-    frame.status_bits = status;
-    frame.raw_rad = SanitizeFloat(raw_rad);
-    frame.raw_deg = SanitizeFloat(raw_rad * kRadToDeg);
-    frame.zero_angle = SanitizeFloat(dir_sign * zero_raw);
-    frame.rel_rad = SanitizeFloat(rel_rad);
-    frame.rel_deg = SanitizeFloat(rel_rad * kRadToDeg);
-    frame.travel_min = SanitizeFloat(travel_min);
-    frame.travel_max = SanitizeFloat(travel_max);
-    frame.omega = SanitizeFloat(online ? (dir_sign * snap.omega) : 0.0f);
-    frame.dm_err_code = (rx_now > 0U) ? (float)snap.error_code : 0.0f;
-    frame.temp_max = SanitizeFloat(temp_max);
-    frame.rx_count = rx_now;
-
-    (void)SeriaLinkSendFrame(&s_link, (uint8_t *)&frame,
-                             (uint16_t)sizeof(frame));
-    osDelay(kDemoLoopPeriodMs);
   }
-}
 
-void board_init(void)
-{
-  board_core_init();
-  board_gpio_init();
-  BRINGUP_BOARD_CAN_INIT();
-  BRINGUP_BOARD_UART_INIT();
-}
-
-void BoardRtosInit(void)
-{
-  (void)osThreadNew(BringupZeroTask, NULL, &s_task_attr);
-}
-
-void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
-{
-  (void)xTask;
-  (void)pcTaskName;
-  taskDISABLE_INTERRUPTS();
-  for (;;)
+  uint16_t status = (uint16_t)kZeroStatusDisOnly;
+  if (online)
   {
+    status |= (uint16_t)kZeroStatusOnline;
   }
-}
-
-void vApplicationMallocFailedHook(void)
-{
-  taskDISABLE_INTERRUPTS();
-  for (;;)
+  if (s_zero_set)
   {
+    status |= (uint16_t)kZeroStatusZeroSet;
   }
+  if (s_zero_sampling)
+  {
+    status |= (uint16_t)kZeroStatusSampling;
+  }
+  if (s_sweep_inited)
+  {
+    status |= (uint16_t)kZeroStatusSweepOk;
+  }
+  if (s_dir_inverted)
+  {
+    status |= (uint16_t)kZeroStatusDirInv;
+  }
+  if (dm_err)
+  {
+    status |= (uint16_t)kZeroStatusDmErr;
+  }
+  if (s_ever_online && !online)
+  {
+    status |= (uint16_t)kZeroStatusLinkLost;
+  }
+
+  float dir_sign = s_dir_inverted ? -1.0f : 1.0f;
+  float zero_raw = s_zero_set ? s_zero_raw_rad : 0.0f;
+  float raw_rad = online ? fb.single_turn_angle_rad : 0.0f;
+  float rel_rad = online ? (dir_sign * (raw_rad - zero_raw)) : 0.0f;
+  float travel_min = s_sweep_inited ? (s_dir_inverted ? -s_raw_rel_max : s_raw_rel_min) : 0.0f;
+  float travel_max = s_sweep_inited ? (s_dir_inverted ? -s_raw_rel_min : s_raw_rel_max) : 0.0f;
+  float temp_max = (fb.rx_count > 0U) ? fmaxf(fb.temperature_mos_c, fb.temperature_c) : 0.0f;
+
+  SeriaLinkStats stats = {0};
+  SeriaLinkGetStats(&ctx->link, &stats);
+
+  BringupZeroTelemetryFrame frame;
+  memset(&frame, 0, sizeof(frame));
+  frame.t_ms = now_ms;
+  frame.status_bits = status;
+  frame.raw_rad = BringupSanitizeFloat(raw_rad);
+  frame.raw_deg = BringupSanitizeFloat(RadianToDegree(raw_rad));
+  frame.zero_angle = BringupSanitizeFloat(dir_sign * zero_raw);
+  frame.rel_rad = BringupSanitizeFloat(rel_rad);
+  frame.rel_deg = BringupSanitizeFloat(RadianToDegree(rel_rad));
+  frame.travel_min = BringupSanitizeFloat(travel_min);
+  frame.travel_max = BringupSanitizeFloat(travel_max);
+  frame.omega = BringupSanitizeFloat(online ? (dir_sign * fb.omega_rad_s) : 0.0f);
+  frame.dm_err_code = (fb.rx_count > 0U) ? (float)fb.error_code : 0.0f;
+  frame.temp_max = BringupSanitizeFloat(temp_max);
+  frame.rx_count = fb.rx_count;
+  frame.drop_count = stats.tx_drop_count;
+
+  (void)SeriaLinkSendFrame(&ctx->link, (uint8_t *)&frame, (uint16_t)sizeof(frame));
 }

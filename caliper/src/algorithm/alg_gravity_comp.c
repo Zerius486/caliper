@@ -6,136 +6,144 @@
 
 #include "alg_conversion.h"
 
-static float SanitizeFinite(float v)
+static float ComputeLutSpring(const GravityCompConfig *cfg, float angle)
 {
-  return isfinite(v) ? v : 0.0f;
-}
-
-static float ComputeLutSpring(const GravityCompConfig *config, float angle_rad)
-{
-  if (config->lut_angles == NULL || config->lut_torques == NULL ||
-      config->lut_count < 2U)
+  if (cfg->lut_angles == NULL || cfg->lut_torques == NULL || cfg->lut_count == 0U)
   {
     return 0.0f;
   }
 
-  uint16_t n = config->lut_count;
-  if (angle_rad <= config->lut_angles[0])
+  // 校验端点及表项有限性与严格单调性
+  for (uint16_t i = 0U; i < cfg->lut_count; ++i)
   {
-    return SanitizeFinite(config->lut_torques[0]);
-  }
-  if (angle_rad >= config->lut_angles[n - 1U])
-  {
-    return SanitizeFinite(config->lut_torques[n - 1U]);
-  }
-
-  for (uint16_t i = 0U; i + 1U < n; ++i)
-  {
-    float x0 = config->lut_angles[i];
-    float x1 = config->lut_angles[i + 1U];
-    if (angle_rad >= x0 && angle_rad <= x1)
+    if (!isfinite(cfg->lut_angles[i]) || !isfinite(cfg->lut_torques[i]))
     {
-      float span = x1 - x0;
-      if (!isfinite(span) || span <= 1.0e-9f)
-      {
-        return SanitizeFinite(config->lut_torques[i]);
-      }
-      float t = (angle_rad - x0) / span;
-      float y0 = SanitizeFinite(config->lut_torques[i]);
-      float y1 = SanitizeFinite(config->lut_torques[i + 1U]);
-      return y0 + t * (y1 - y0);
+      return 0.0f;
+    }
+    if (i > 0U && !(cfg->lut_angles[i] > cfg->lut_angles[i - 1U]))
+    {
+      return 0.0f;
     }
   }
-  return 0.0f;
+
+  if (cfg->lut_count == 1U || angle <= cfg->lut_angles[0])
+  {
+    return cfg->lut_torques[0];
+  }
+  uint16_t last = (uint16_t)(cfg->lut_count - 1U);
+  if (angle >= cfg->lut_angles[last])
+  {
+    return cfg->lut_torques[last];
+  }
+
+  // 二分查找所在区间
+  uint16_t lo = 0U;
+  uint16_t hi = last;
+  while ((uint32_t)(hi - lo) > 1U)
+  {
+    uint16_t mid = (uint16_t)(lo + (hi - lo) / 2U);
+    if (angle < cfg->lut_angles[mid])
+    {
+      hi = mid;
+    }
+    else
+    {
+      lo = mid;
+    }
+  }
+
+  float t = (angle - cfg->lut_angles[lo]) / (cfg->lut_angles[hi] - cfg->lut_angles[lo]);
+  return cfg->lut_torques[lo] + t * (cfg->lut_torques[hi] - cfg->lut_torques[lo]);
 }
 
-static float ComputeSpringTorque(const GravityCompConfig *config,
-                                 float joint_angle_rad)
+static float ComputeLinkageSpring(const GravityCompConfig *cfg, float angle)
 {
-  float spring_tau = 0.0f;
+  if (!isfinite(cfg->linkage_r1) || !isfinite(cfg->linkage_r2) || !(cfg->linkage_r1 > 0.0f) ||
+      !(cfg->linkage_r2 > 0.0f) || !isfinite(cfg->linkage_angle_offset) ||
+      !isfinite(cfg->linkage_rest_length) || !isfinite(cfg->linkage_stiffness) ||
+      !isfinite(cfg->linkage_preload))
+  {
+    return 0.0f;
+  }
 
-  switch (config->spring_mode)
+  float alpha = angle + cfg->linkage_angle_offset;
+  // 用 (r1 - r2)^2 + 4*r1*r2*sin^2(alpha/2) 替代余弦定理，消除 r1≈r2 且 alpha≈0 时的相减精度损失
+  float dr = cfg->linkage_r1 - cfg->linkage_r2;
+  float sh = sinf(0.5f * alpha);
+  float len_sq = dr * dr + 4.0f * cfg->linkage_r1 * cfg->linkage_r2 * sh * sh;
+  if (!(len_sq > 1.0e-12f))
+  {
+    return 0.0f;
+  }
+  float len = sqrtf(len_sq);
+  float force = cfg->linkage_preload + cfg->linkage_stiffness * (len - cfg->linkage_rest_length);
+  if (cfg->linkage_tension_only && force < 0.0f)
+  {
+    force = 0.0f;
+  }
+
+  float moment_arm = (cfg->linkage_r1 * cfg->linkage_r2 * sinf(alpha)) / len;
+  float sign =
+      (isfinite(cfg->linkage_torque_sign) && cfg->linkage_torque_sign < 0.0f) ? -1.0f : 1.0f;
+  return sign * force * moment_arm;
+}
+
+static float ComputeSpringTorque(const GravityCompConfig *cfg, float angle)
+{
+  float tau = 0.0f;
+  float d = angle - (isfinite(cfg->spring_eq_angle_rad) ? cfg->spring_eq_angle_rad : 0.0f);
+
+  switch (cfg->spring_mode)
   {
   case kSpringCompLinearTorsion:
-  {
-    float d = joint_angle_rad - SanitizeFinite(config->spring_eq_angle_rad);
-    spring_tau = SanitizeFinite(config->spring_tau0) +
-                 SanitizeFinite(config->spring_k1) * d;
-    break;
-  }
-  case kSpringCompPolynomial:
-  {
-    float d = joint_angle_rad - SanitizeFinite(config->spring_eq_angle_rad);
-    float d2 = d * d;
-    spring_tau = SanitizeFinite(config->spring_tau0) +
-                 SanitizeFinite(config->spring_k1) * d +
-                 SanitizeFinite(config->spring_k2) * d2 +
-                 SanitizeFinite(config->spring_k3) * d2 * d;
-    break;
-  }
-  case kSpringCompLinkage:
-  {
-    float r1 = config->linkage_r1;
-    float r2 = config->linkage_r2;
-    if (isfinite(r1) && isfinite(r2) && r1 > 0.0f && r2 > 0.0f)
+    if (isfinite(cfg->spring_tau0) && isfinite(cfg->spring_k1))
     {
-      float alpha =
-          joint_angle_rad + SanitizeFinite(config->linkage_angle_offset);
-      float len_sq =
-          r1 * r1 + r2 * r2 - 2.0f * r1 * r2 * cosf(alpha);
-      float length = (len_sq > 0.0f) ? sqrtf(len_sq) : 0.0f;
-      if (length > 1.0e-6f)
-      {
-        float force = SanitizeFinite(config->linkage_preload) +
-                      SanitizeFinite(config->linkage_stiffness) *
-                          (length - SanitizeFinite(config->linkage_rest_length));
-        if (config->linkage_tension_only && force < 0.0f)
-        {
-          force = 0.0f;
-        }
-        float sign = (config->linkage_torque_sign < 0.0f) ? -1.0f : 1.0f;
-        spring_tau = sign * force * r1 * r2 * sinf(alpha) / length;
-      }
+      tau = cfg->spring_tau0 + cfg->spring_k1 * d;
     }
     break;
-  }
+  case kSpringCompPolynomial:
+    if (isfinite(cfg->spring_tau0) && isfinite(cfg->spring_k1) && isfinite(cfg->spring_k2) &&
+        isfinite(cfg->spring_k3))
+    {
+      tau = cfg->spring_tau0 + d * (cfg->spring_k1 + d * (cfg->spring_k2 + d * cfg->spring_k3));
+    }
+    break;
+  case kSpringCompLinkage:
+    tau = ComputeLinkageSpring(cfg, angle);
+    break;
   case kSpringCompLookupTable:
-    spring_tau = ComputeLutSpring(config, joint_angle_rad);
+    tau = ComputeLutSpring(cfg, angle);
     break;
   case kSpringCompNone:
   default:
     break;
   }
 
-  if (config->custom_spring_fn != NULL)
+  if (cfg->custom_spring_fn != NULL)
   {
-    spring_tau +=
-        SanitizeFinite(config->custom_spring_fn(joint_angle_rad,
-                                                config->custom_spring_ctx));
+    float extra = cfg->custom_spring_fn(angle, cfg->custom_spring_ctx);
+    if (isfinite(extra))
+    {
+      tau += extra;
+    }
   }
-
-  return SanitizeFinite(spring_tau);
+  return isfinite(tau) ? tau : 0.0f;
 }
 
-static GravityCompOutput FinalizeOutput(const GravityCompConfig *config,
-                                        float gravity_tau, float spring_tau)
+static GravityCompOutput FinalizeOutput(const GravityCompConfig *cfg, float g_tau, float s_tau)
 {
   GravityCompOutput out = {0.0f, 0.0f, 0.0f};
-  out.gravity_torque = SanitizeFinite(gravity_tau);
-  out.spring_torque = SanitizeFinite(spring_tau);
+  out.gravity_torque = isfinite(g_tau) ? g_tau : 0.0f;
+  out.spring_torque = isfinite(s_tau) ? s_tau : 0.0f;
   float total = out.gravity_torque + out.spring_torque;
-  if (isfinite(config->output_limit) && config->output_limit > 0.0f)
+  if (isfinite(cfg->output_limit) && cfg->output_limit > 0.0f)
   {
-    total = MathClamp(total, -config->output_limit, config->output_limit);
+    total = MathClamp(total, -cfg->output_limit, cfg->output_limit);
   }
-  out.total_torque = SanitizeFinite(total);
+  out.total_torque = isfinite(total) ? total : 0.0f;
   return out;
 }
 
-/**
- * @brief 使用安全默认值初始化重力与弹性补偿配置
- * @param config 配置指针
- */
 void GravityCompConfigInit(GravityCompConfig *config)
 {
   if (config == NULL)
@@ -143,67 +151,44 @@ void GravityCompConfigInit(GravityCompConfig *config)
     return;
   }
   memset(config, 0, sizeof(*config));
-  config->enable_gravity = true;
-  config->spring_mode = kSpringCompNone;
   config->linkage_torque_sign = 1.0f;
 }
 
-/**
- * @brief 计算 2D 平面关节重力（含质心相位偏角）与弹簧/扭簧非线性补偿
- * @param config 配置指针
- * @param joint_angle_rad 关节相对零位角度（rad）
- * @return 分项及合成限幅后的补偿量
- */
-GravityCompOutput GravityCompCalculate(const GravityCompConfig *config,
-                                       float joint_angle_rad)
+GravityCompOutput GravityCompCalculate(const GravityCompConfig *config, float joint_angle_rad)
 {
-  GravityCompOutput out = {0.0f, 0.0f, 0.0f};
+  GravityCompOutput zero = {0.0f, 0.0f, 0.0f};
   if (config == NULL || !isfinite(joint_angle_rad))
   {
-    return out;
+    return zero;
   }
 
-  float gravity_tau = 0.0f;
-  if (config->enable_gravity && isfinite(config->kg_gravity))
+  float g_tau = 0.0f;
+  if (config->enable_gravity && isfinite(config->kg_gravity) && isfinite(config->com_phase_rad))
   {
-    float phi = SanitizeFinite(config->com_phase_rad);
-    gravity_tau = config->kg_gravity * cosf(joint_angle_rad + phi);
+    g_tau = config->kg_gravity * cosf(joint_angle_rad + config->com_phase_rad);
   }
-
-  float spring_tau = ComputeSpringTorque(config, joint_angle_rad);
-  return FinalizeOutput(config, gravity_tau, spring_tau);
+  float s_tau = ComputeSpringTorque(config, joint_angle_rad);
+  return FinalizeOutput(config, g_tau, s_tau);
 }
 
-/**
- * @brief 计算 3D 坡面感知关节重力（含质心相位偏角）与弹簧/扭簧非线性补偿
- * @note 设世界竖直单位向量在关节连体坐标（X 沿参考杆方向，Z 垂直于参考杆向上）的分量为
- *       (gravity_z_x, gravity_z_z)；在平地（FLU 绕 +Y 旋转 -theta 抬起 +theta）时为
- *       (+sin(theta), cos(theta))，故 gravity_z_z * cos(phi) - gravity_z_x * sin(phi) == cos(theta + phi)。
- * @param config 配置指针
- * @param joint_angle_rad 关节相对机械零位角度（rad，用于弹簧项）
- * @param gravity_z_x 世界竖直轴在连体 X 方向投影
- * @param gravity_z_z 世界竖直轴在连体 Z 方向投影
- * @return 分项及合成限幅后的补偿量
- */
-GravityCompOutput GravityCompCalculate3D(const GravityCompConfig *config,
-                                         float joint_angle_rad,
+GravityCompOutput GravityCompCalculate3D(const GravityCompConfig *config, float joint_angle_rad,
                                          float gravity_z_x, float gravity_z_z)
 {
-  GravityCompOutput out = {0.0f, 0.0f, 0.0f};
-  if (config == NULL || !isfinite(joint_angle_rad))
+  GravityCompOutput zero = {0.0f, 0.0f, 0.0f};
+  if (config == NULL || !isfinite(joint_angle_rad) || !isfinite(gravity_z_x) ||
+      !isfinite(gravity_z_z))
   {
-    return out;
+    return zero;
   }
 
-  float gravity_tau = 0.0f;
-  if (config->enable_gravity && isfinite(config->kg_gravity) &&
-      isfinite(gravity_z_x) && isfinite(gravity_z_z))
+  float g_tau = 0.0f;
+  if (config->enable_gravity && isfinite(config->kg_gravity) && isfinite(config->com_phase_rad))
   {
-    float phi = SanitizeFinite(config->com_phase_rad);
-    gravity_tau =
-        config->kg_gravity * (gravity_z_z * cosf(phi) - gravity_z_x * sinf(phi));
+    // 右手 FLU 系下绕 +Y 低头 pitch = theta，单位重力在 XZ 平面投影为 (+sin(theta), cos(theta))
+    float c_phi = cosf(config->com_phase_rad);
+    float s_phi = sinf(config->com_phase_rad);
+    g_tau = config->kg_gravity * (gravity_z_z * c_phi - gravity_z_x * s_phi);
   }
-
-  float spring_tau = ComputeSpringTorque(config, joint_angle_rad);
-  return FinalizeOutput(config, gravity_tau, spring_tau);
+  float s_tau = ComputeSpringTorque(config, joint_angle_rad);
+  return FinalizeOutput(config, g_tau, s_tau);
 }

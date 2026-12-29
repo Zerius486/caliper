@@ -1,269 +1,236 @@
 #include "alg_pid.h"
 
 #include <math.h>
-#include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 #include "alg_conversion.h"
-/**
- * @brief 更新增益并用积分状态保持当前控制输出
- * @param pid_object PID控制器结构体指针
- * @param kp 比例增益
- * @param ki 积分增益
- * @param kd 微分增益
- * @return 是否成功
- */
-bool PidSetGains(PidObject *pid_object, float kp, float ki, float kd)
+
+void PidConfigInit(PidConfig *cfg)
 {
-  if (pid_object == NULL || !isfinite(kp) || !isfinite(ki) || !isfinite(kd) ||
-      kp < 0.0f || ki < 0.0f || kd < 0.0f || pid_object->sampling_time <= 0.0f)
+  if (cfg == NULL)
+  {
+    return;
+  }
+  memset(cfg, 0, sizeof(*cfg));
+  cfg->sampling_time = 0.001f;
+  cfg->output_max = 1.0f;
+  cfg->d_lpf_alpha = 1.0f;
+}
+
+bool PidInit(PidObject *pid, const PidConfig *cfg)
+{
+  if (pid == NULL || cfg == NULL)
   {
     return false;
   }
-  float slope = 0.0f;
-  float feedforward = 0.0f;
-  if (pid_object->has_sample && isfinite(pid_object->inv_dt) &&
-      pid_object->inv_dt > 0.0f)
+  if (!isfinite(cfg->kp) || cfg->kp < 0.0f || !isfinite(cfg->ki) || cfg->ki < 0.0f ||
+      !isfinite(cfg->kd) || cfg->kd < 0.0f || !isfinite(cfg->kff) ||
+      !isfinite(cfg->sampling_time) || !(cfg->sampling_time > 0.0f) || !isfinite(cfg->output_max) ||
+      !(cfg->output_max > 0.0f) || !isfinite(cfg->integral_max) || cfg->integral_max < 0.0f ||
+      !isfinite(cfg->deadband_threshold) || cfg->deadband_threshold < 0.0f ||
+      !isfinite(cfg->integral_separate_threshold) || cfg->integral_separate_threshold < 0.0f ||
+      !isfinite(cfg->d_lpf_alpha) || cfg->d_lpf_alpha < 0.0f || cfg->d_lpf_alpha > 1.0f)
   {
-    slope = pid_object->is_derivativeonfeedback_enabled
-                ? -(pid_object->feedback - pid_object->previous_feedback) *
-                      pid_object->inv_dt
-                : (pid_object->error - pid_object->previous_error) *
-                      pid_object->inv_dt;
-    feedforward =
-        pid_object->is_feedforward_enabled
-            ? pid_object->kff *
-                  (pid_object->reference - pid_object->previous_reference) *
-                  pid_object->inv_dt
-            : 0.0f;
+    return false;
   }
-  float integral =
-      pid_object->output - kp * pid_object->error - kd * slope - feedforward;
-  pid_object->kp = kp;
-  pid_object->ki = ki;
-  pid_object->kd = kd;
-  // integral_max 固定为积分输出幅值上限（与 output 同量纲），切换 ki (含 0 <-> 非零) 不再改写该配置
-  if (ki > 0.0f)
-  {
-    if (pid_object->is_antiwindup_enabled &&
-        isfinite(pid_object->integral_max) && pid_object->integral_max >= 0.0f)
-    {
-      integral = MathClamp(integral, -pid_object->integral_max,
-                           pid_object->integral_max);
-    }
-    pid_object->error_sum = integral / ki;
-  }
-  else
-  {
-    pid_object->error_sum = 0.0f;
-  }
+
+  memset(pid, 0, sizeof(*pid));
+  pid->kp = cfg->kp;
+  pid->ki = cfg->ki;
+  pid->kd = cfg->kd;
+  pid->kff = cfg->kff;
+  pid->sampling_time = cfg->sampling_time;
+  pid->inv_dt = 1.0f / cfg->sampling_time;
+  pid->output_max = cfg->output_max;
+  pid->integral_max = cfg->integral_max;
+  pid->d_lpf_alpha = (cfg->d_lpf_alpha > 0.0f) ? cfg->d_lpf_alpha : 1.0f;
+  pid->deadband_threshold = cfg->deadband_threshold;
+  pid->integral_separate_threshold = cfg->integral_separate_threshold;
+  pid->derivative_on_feedback = cfg->derivative_on_feedback;
+  pid->integral_separate_enabled = cfg->integral_separate_enabled;
+  pid->angle_wrap_enabled = cfg->angle_wrap_enabled;
+  pid->is_first_run = true;
+  pid->initialized = true;
   return true;
 }
 
-/**
- * @brief 跟踪外部限幅后的输出差并修正积分状态
- * @param pid_object PID控制器结构体指针
- * @param output_difference 最终指令减限幅前总请求
- * @param tracking_rate 跟踪速率（1/s）
- */
-void PidTrackOutput(PidObject *pid_object, float output_difference,
-                    float tracking_rate)
+void PidReset(PidObject *pid)
 {
-  if (pid_object == NULL || pid_object->ki <= 0.0f ||
-      !isfinite(output_difference) || !isfinite(tracking_rate) ||
-      tracking_rate <= 0.0f)
+  if (pid == NULL)
   {
     return;
   }
-  float fraction = fminf(tracking_rate * pid_object->sampling_time, 1.0f);
-  float i_out = pid_object->ki * pid_object->error_sum +
-                fraction * output_difference;
-  if (pid_object->is_antiwindup_enabled && isfinite(pid_object->integral_max) &&
-      pid_object->integral_max >= 0.0f)
-  {
-    i_out = MathClamp(i_out, -pid_object->integral_max,
-                      pid_object->integral_max);
-  }
-  pid_object->error_sum = i_out / pid_object->ki;
+  pid->target = 0.0f;
+  pid->previous_target = 0.0f;
+  pid->feedback = 0.0f;
+  pid->previous_feedback = 0.0f;
+  pid->error = 0.0f;
+  pid->previous_error = 0.0f;
+  pid->last_d_error = 0.0f;
+  pid->p_out = 0.0f;
+  pid->i_out = 0.0f;
+  pid->d_out = 0.0f;
+  pid->ff_out = 0.0f;
+  pid->raw_output = 0.0f;
+  pid->output = 0.0f;
+  pid->is_saturated = false;
+  pid->is_first_run = true;
 }
 
-/**
- * @brief 重置PID控制器状态
- * @param pid_object PID控制器结构体指针
- */
-void PidReset(PidObject *pid_object)
+bool PidSetGains(PidObject *pid, float kp, float ki, float kd)
 {
-  if (pid_object == NULL)
+  if (pid == NULL || !pid->initialized || !isfinite(kp) || kp < 0.0f || !isfinite(ki) ||
+      ki < 0.0f || !isfinite(kd) || kd < 0.0f)
+  {
+    return false;
+  }
+
+  // 直接调整 i_out 吸收 P/D 跳变实现无扰切换（无 ki 除法、不漂移 integral_max）
+  if (!pid->is_first_run)
+  {
+    float delta_p = (kp - pid->kp) * pid->error;
+    float delta_d = (kd - pid->kd) * pid->last_d_error;
+    if (ki > 0.0f && pid->integral_max > 0.0f)
+    {
+      pid->i_out = MathClamp(pid->i_out - delta_p - delta_d, -pid->integral_max, pid->integral_max);
+    }
+    else
+    {
+      pid->i_out = 0.0f;
+    }
+  }
+  else if (ki == 0.0f)
+  {
+    pid->i_out = 0.0f;
+  }
+
+  pid->kp = kp;
+  pid->ki = ki;
+  pid->kd = kd;
+  return true;
+}
+
+bool PidSetLimits(PidObject *pid, float output_max, float integral_max)
+{
+  if (pid == NULL || !pid->initialized || !isfinite(output_max) || !(output_max > 0.0f) ||
+      !isfinite(integral_max) || integral_max < 0.0f)
+  {
+    return false;
+  }
+  pid->output_max = output_max;
+  pid->integral_max = integral_max;
+  pid->i_out = MathClamp(pid->i_out, -integral_max, integral_max);
+  return true;
+}
+
+void PidTrackOutput(PidObject *pid, float output_delta)
+{
+  if (pid == NULL || !pid->initialized || !isfinite(output_delta) || pid->ki <= 0.0f ||
+      pid->integral_max <= 0.0f)
   {
     return;
   }
-  pid_object->has_sample = false;
-  pid_object->reference = 0.0f;
-  pid_object->feedback = 0.0f;
-  pid_object->error = 0.0f;
-  pid_object->error_sum = 0.0f;
-  pid_object->previous_error = 0.0f;
-  pid_object->raw_output = 0.0f;
-  pid_object->output = 0.0f;
-  pid_object->is_saturated = false;
-  pid_object->previous_reference = 0.0f;
-  pid_object->previous_feedback = 0.0f;
+  // 外部限幅/功率分配退饱和反算直接作用于 i_out，免除 1/ki 除法风险
+  pid->i_out = MathClamp(pid->i_out + output_delta, -pid->integral_max, pid->integral_max);
 }
-/**
- * @brief 按配置初始化PID控制器
- * @param pid_object PID控制器结构体指针
- * @param pid_config PID配置结构体指针
- */
-void PidInit(PidObject *pid_object, PidConfig *pid_config)
+
+float PidCalculate(PidObject *pid, float target, float feedback)
 {
-  if (pid_object == NULL || pid_config == NULL)
+  if (pid == NULL || !pid->initialized || !isfinite(target) || !isfinite(feedback))
   {
-    return;
-  }
-  bool valid = isfinite(pid_config->kp) && isfinite(pid_config->ki) &&
-               isfinite(pid_config->kd) && isfinite(pid_config->sampling_time) &&
-               isfinite(pid_config->output_max) &&
-               isfinite(pid_config->integral_max) &&
-               pid_config->sampling_time > 0.0f &&
-               pid_config->output_max >= 0.0f &&
-               pid_config->integral_max >= 0.0f;
-  pid_object->is_enabled = valid;
-  pid_object->kp = pid_config->kp;
-  pid_object->ki = pid_config->ki;
-  pid_object->kd = pid_config->kd;
-  pid_object->sampling_time = pid_config->sampling_time;
-  pid_object->inv_dt = valid ? (1.0f / pid_config->sampling_time) : 0.0f;
-  PidReset(pid_object);
-  pid_object->is_derivativeonfeedback_enabled =
-      pid_config->is_derivativeonfeedback_enabled;
-  pid_object->is_feedforward_enabled = pid_config->is_feedforward_enabled;
-  pid_object->kff = pid_config->kff;
-  pid_object->is_antiwindup_enabled = pid_config->is_antiwindup_enabled;
-  pid_object->output_max = pid_config->output_max;
-  pid_object->integral_max = pid_config->integral_max;
-  pid_object->is_deadband_enabled = pid_config->is_deadband_enabled;
-  pid_object->deadband_threshold = pid_config->deadband_threshold;
-  pid_object->is_integralseparate_enabled =
-      pid_config->is_integralseparate_enabled;
-  pid_object->integral_separate_threshold =
-      pid_config->integral_separate_threshold;
-}
-/**
- * @brief 计算PID输出
- * @param pid_object PID控制器结构体指针
- * @param reference 目标值
- * @param feedback 反馈值
- * @return PID输出值
- */
-float PidCalculate(PidObject *pid_object, float reference, float feedback)
-{
-  if (pid_object == NULL)
-  {
+    if (pid != NULL)
+    {
+      pid->raw_output = 0.0f;
+      pid->output = 0.0f;
+      pid->is_saturated = false;
+    }
     return 0.0f;
   }
-  if (!pid_object->is_enabled || pid_object->sampling_time <= 0.0f ||
-      !isfinite(reference) || !isfinite(feedback))
+
+  pid->target = target;
+  pid->feedback = feedback;
+  pid->error = pid->angle_wrap_enabled ? MathAngleDiff(target, feedback) : (target - feedback);
+
+  pid->p_out = pid->kp * pid->error;
+
+  float raw_d_rate = 0.0f;
+  if (pid->is_first_run)
   {
-    pid_object->raw_output = 0.0f;
-    pid_object->output = 0.0f;
-    pid_object->is_saturated = false;
-    return 0.0f;
-  }
-  float current_error = reference - feedback;
-  if (!pid_object->has_sample)
-  {
-    pid_object->has_sample = true;
-    pid_object->previous_reference = reference;
-    pid_object->previous_feedback = feedback;
-    pid_object->previous_error = current_error;
-  }
-  else
-  {
-    pid_object->previous_reference = pid_object->reference;
-    pid_object->previous_feedback = pid_object->feedback;
-  }
-  pid_object->reference = reference;
-  pid_object->feedback = feedback;
-  pid_object->error = current_error;
-  float p_out = pid_object->kp * pid_object->error;
-  float d_out = 0.0f;
-  // 微分先行
-  if (pid_object->is_derivativeonfeedback_enabled)
-  {
-    d_out = -pid_object->kd *
-            (pid_object->feedback - pid_object->previous_feedback) *
-            pid_object->inv_dt;
+    pid->previous_target = target;
+    pid->previous_feedback = feedback;
+    pid->previous_error = pid->error;
+    pid->last_d_error = 0.0f;
+    pid->d_out = 0.0f;
+    pid->ff_out = 0.0f;
+    pid->is_first_run = false;
   }
   else
   {
-    d_out = pid_object->kd * (pid_object->error - pid_object->previous_error) *
-            pid_object->inv_dt;
-  }
-  // 前馈计算
-  float ff_out = 0.0f;
-  if (pid_object->is_feedforward_enabled)
-  {
-    ff_out = pid_object->kff *
-             (pid_object->reference - pid_object->previous_reference) *
-             pid_object->inv_dt;
-  }
-  // 积分分离逻辑
-  bool is_integral_separate = false;
-  if (pid_object->is_integralseparate_enabled &&
-      fabsf(pid_object->error) > pid_object->integral_separate_threshold)
-  {
-    is_integral_separate = true;
-  }
-  float i_out = 0.0f;
-  if (pid_object->ki > 0.0f)
-  {
-    if (!is_integral_separate)
+    if (pid->derivative_on_feedback)
     {
-      float delta_sum =
-          0.5f * (pid_object->error + pid_object->previous_error) *
-          pid_object->sampling_time;
-      float candidate_sum = pid_object->error_sum + delta_sum;
-      bool is_integral_updated = true;
-      if (pid_object->is_antiwindup_enabled)
-      {
-        float i_out_potential = pid_object->ki * candidate_sum;
-        float total_output_potential = p_out + d_out + ff_out + i_out_potential;
-        if ((total_output_potential > pid_object->output_max &&
-             pid_object->error > 0.0f) ||
-            (total_output_potential < -pid_object->output_max &&
-             pid_object->error < 0.0f))
-        {
-          is_integral_updated = false;
-        }
-      }
-      if (is_integral_updated)
-      {
-        pid_object->error_sum = candidate_sum;
-      }
+      float df = pid->angle_wrap_enabled ? MathAngleDiff(feedback, pid->previous_feedback)
+                                         : (feedback - pid->previous_feedback);
+      raw_d_rate = -df * pid->inv_dt;
     }
-    i_out = pid_object->ki * pid_object->error_sum;
-    if (pid_object->is_antiwindup_enabled &&
-        isfinite(pid_object->integral_max) && pid_object->integral_max >= 0.0f)
+    else
     {
-      i_out = MathClamp(i_out, -pid_object->integral_max,
-                        pid_object->integral_max);
-      pid_object->error_sum = i_out / pid_object->ki;
+      float de = pid->angle_wrap_enabled ? MathAngleDiff(pid->error, pid->previous_error)
+                                         : (pid->error - pid->previous_error);
+      raw_d_rate = de * pid->inv_dt;
+    }
+    // D 项一阶低通滤波，抑制 1 kHz 微分噪声放大
+    pid->last_d_error += pid->d_lpf_alpha * (raw_d_rate - pid->last_d_error);
+    pid->d_out = pid->kd * pid->last_d_error;
+
+    float d_ref = pid->angle_wrap_enabled ? MathAngleDiff(target, pid->previous_target)
+                                          : (target - pid->previous_target);
+    pid->ff_out = pid->kff * d_ref * pid->inv_dt;
+  }
+
+  // 先试算未叠加本拍增量时的合成输出，按梯形增量 delta_i 符号执行条件抗饱和
+  float delta_i = 0.5f * (pid->error + pid->previous_error) * pid->sampling_time * pid->ki;
+  float pre_total = pid->p_out + pid->i_out + pid->d_out + pid->ff_out;
+  bool in_deadband =
+      (pid->deadband_threshold > 0.0f) && (fabsf(pre_total) < pid->deadband_threshold);
+  bool separated =
+      pid->integral_separate_enabled && (fabsf(pid->error) > pid->integral_separate_threshold);
+
+  if (pid->ki > 0.0f && pid->integral_max > 0.0f && !separated && !in_deadband)
+  {
+    bool sat_high = (pre_total >= pid->output_max) && (delta_i > 0.0f);
+    bool sat_low = (pre_total <= -pid->output_max) && (delta_i < 0.0f);
+    if (!sat_high && !sat_low)
+    {
+      pid->i_out = MathClamp(pid->i_out + delta_i, -pid->integral_max, pid->integral_max);
     }
   }
+  else if (pid->ki == 0.0f)
+  {
+    pid->i_out = 0.0f;
+  }
+
+  float raw = pid->p_out + pid->i_out + pid->d_out + pid->ff_out;
+  if (pid->deadband_threshold > 0.0f && fabsf(raw) < pid->deadband_threshold)
+  {
+    raw = 0.0f;
+  }
+
+  pid->raw_output = raw;
+  if (!isfinite(raw))
+  {
+    pid->output = 0.0f;
+    pid->is_saturated = false;
+  }
   else
   {
-    pid_object->error_sum = 0.0f;
+    float clamped = MathClamp(raw, -pid->output_max, pid->output_max);
+    pid->output = clamped;
+    pid->is_saturated = (clamped != raw);
   }
-  float raw_output = p_out + i_out + d_out + ff_out;
-  if (pid_object->is_deadband_enabled)
-  {
-    raw_output = MathDeadband(raw_output, pid_object->deadband_threshold);
-  }
-  float clamped =
-      MathClamp(raw_output, -pid_object->output_max, pid_object->output_max);
-  pid_object->raw_output = raw_output;
-  pid_object->is_saturated = (clamped != raw_output);
-  pid_object->output = clamped;
-  pid_object->previous_error = pid_object->error;
-  return pid_object->output;
+
+  pid->previous_target = target;
+  pid->previous_feedback = feedback;
+  pid->previous_error = pid->error;
+  return pid->output;
 }
